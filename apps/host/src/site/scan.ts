@@ -1,5 +1,6 @@
 import { sanitizeLogLine } from "@anyone-tools/common";
 import { posix } from "node:path";
+import { constants as zlibConstants, gunzipSync } from "node:zlib";
 import type { Sys } from "../sys";
 import { imageHasGps, MAX_IMAGE_BYTES } from "./exif";
 import { asSourceChanged, dotAncestor, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
@@ -18,7 +19,8 @@ export type FindingKind =
   | "unscannable-tag"
   | "external-url-in-text"
   | "secret-key"
-  | "private-file";
+  | "private-file"
+  | "archive-unchecked";
 
 /** "warn" blocks a publish unless --force; "info" is only shown. */
 export interface Finding {
@@ -632,9 +634,32 @@ export function decodeText(bytes: Uint8Array): string {
 const HS_SECRET_KEY_NAME = "hs_ed25519_secret_key";
 /** Every file up to this size is checked for key content (a key file is 96 bytes; a key tar about 10 KiB). */
 const KEY_SCAN_BYTES = 64 * 1024;
-/** Tars are checked up to MAX_TEXT_BYTES, whatever their size limit as small files. */
-const TAR_EXT = /\.tar$/i;
+/** Archives are checked up to MAX_TEXT_BYTES, whatever their size limit as small files. */
+const ARCHIVE_EXT = /\.(?:tar|gz|tgz)$/i;
 const KEY_PREFIXES = ["== ed25519v1-secret", "== ed25519v1-public"].map((p) => new TextEncoder().encode(p));
+/** Searched for anywhere: a secret key inside pax, cpio, a stored zip, or a renamed key file. */
+const SECRET_KEY_MARK = new TextEncoder().encode("== ed25519v1-secret");
+/** gzip: only this much compressed input is inflated, to at most GUNZIP_MAX_OUT bytes. */
+const GUNZIP_HEAD = 256 * 1024;
+const GUNZIP_MAX_OUT = 1 << 20;
+
+/**
+ * "key" for a key file or an archive holding one; "unchecked" for gzip data that could not be
+ * inflated within the bounds (a bomb, a large archive, or corrupt data): never treated as clean.
+ * gzip is recognised by its magic bytes (1f 8b), whatever the file's name.
+ */
+export function keyCheck(b: Uint8Array): "key" | "unchecked" | null {
+  if (b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b) {
+    let inflated: Uint8Array;
+    try {
+      inflated = gunzipSync(b.subarray(0, GUNZIP_HEAD), { maxOutputLength: GUNZIP_MAX_OUT, finishFlush: zlibConstants.Z_SYNC_FLUSH });
+    } catch {
+      return "unchecked"; // RangeError (over the output cap) or Z_DATA_ERROR
+    }
+    return looksLikeKey(inflated) ? "key" : null;
+  }
+  return looksLikeKey(b) ? "key" : null;
+}
 
 function secretKeyFinding(rel: string): Finding {
   return {
@@ -655,12 +680,14 @@ function tarField(h: Uint8Array, at: number, len: number): string {
 }
 
 /**
- * True for an anon/Tor key file (by its "== ed25519v1-secret" or "-public" header), or a tar whose
+ * True for an anon/Tor key file (by its "== ed25519v1-secret" or "-public" header), any bytes that
+ * contain "== ed25519v1-secret" anywhere (pax, cpio, a stored zip, a key at an offset), or a tar whose
  * headers name hs_ed25519_secret_key (ustar name and prefix fields, and GNU long names). Bounded by
  * the bytes given: one step per 512-byte header, data blocks skipped.
  */
 export function looksLikeKey(b: Uint8Array): boolean {
   if (KEY_PREFIXES.some((p) => startsWith(b, p))) return true;
+  if (Buffer.from(b.buffer, b.byteOffset, b.byteLength).indexOf(SECRET_KEY_MARK) >= 0) return true;
   for (let off = 0; off + 512 <= b.length; ) {
     const h = b.subarray(off, off + 512);
     if (h.every((c) => c === 0)) return false;
@@ -730,12 +757,13 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
       out.push(secretKeyFinding(e.rel));
       continue;
     }
-    if (e.size <= KEY_SCAN_BYTES || (TAR_EXT.test(e.rel) && e.size <= MAX_TEXT_BYTES)) {
-      const head = await readListed(sys, root, e.rel, Math.max(KEY_SCAN_BYTES, MAX_TEXT_BYTES));
-      if (looksLikeKey(head)) {
+    if (e.size <= KEY_SCAN_BYTES || (ARCHIVE_EXT.test(e.rel) && e.size <= MAX_TEXT_BYTES)) {
+      const verdict = keyCheck(await readListed(sys, root, e.rel, Math.max(KEY_SCAN_BYTES, MAX_TEXT_BYTES)));
+      if (verdict === "key") {
         out.push(secretKeyFinding(e.rel));
         continue;
       }
+      if (verdict === "unchecked") out.push({ level: "warn", kind: "archive-unchecked", file: e.rel, detail: "could not check this archive for keys" });
     }
     if (IMAGE_EXT.test(e.rel)) {
       if (e.size > MAX_IMAGE_BYTES) {

@@ -6,6 +6,7 @@ import type { Sys } from "../sys";
 import { asSourceChanged, dotAncestor, SourceChangedError, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
 
 export const KEEP_RELEASES = 3;
+const HS_SECRET_KEY_NAME = "hs_ed25519_secret_key";
 /** A UTC timestamp, plus a zero-padded counter for a second publish in the same second, so names sort by age. */
 const RELEASE_ID = /^\d{8}T\d{6}Z(?:-\d{3})?$/;
 
@@ -57,6 +58,12 @@ export async function publishSite(
   const root = tree.root;
   // Dot files and folders (.env, .git) are never copied into the world-readable release.
   const entries = tree.entries.filter((e) => dotAncestor(e.rel) === null);
+
+  // Defence in depth: the scanner refuses key files too, but a key must never reach a world-readable release.
+  const keys = entries.filter((e) => posix.basename(e.rel) === HS_SECRET_KEY_NAME);
+  if (keys.length > 0) {
+    throw new PublishError(`refusing to publish a hidden-service key: ${keys.map((e) => sanitizeLogLine(e.rel)).join(", ")}`);
+  }
 
   const escaping = entries.filter((e) => e.kind === "symlink" && !symlinkTargetAllowed(e.target ?? ""));
   if (escaping.length > 0) {

@@ -13,6 +13,7 @@ import {
 } from "../src/site/scan";
 import { renderTemplate, TEMPLATE_NAMES } from "../src/site/templates";
 import { SourceChangedError, walkSource } from "../src/site/walk";
+import { gzipSync } from "node:zlib";
 import { FakeSys } from "./helpers/fake-sys";
 import { app1Exif, exifChunk, jpeg, png, tiff } from "./helpers/images";
 
@@ -636,6 +637,70 @@ describe("private files and key files (Phase 5a review, I2)", () => {
     expect(f.filter((x) => x.kind === "private-file")).toEqual([
       { level: "warn", kind: "private-file", file: "diary.txt", detail: "this file is private on disk (mode 600); publishing makes it public" },
       { level: "warn", kind: "private-file", file: "g.txt", detail: "this file is private on disk (mode 640); publishing makes it public" },
+    ]);
+  });
+});
+
+describe("compressed and other key containers (Phase 5b, item 0)", () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const keyFile = () => {
+    const out = new Uint8Array(96);
+    out.set(enc("== ed25519v1-secret: type0 ==\0\0\0"));
+    return out;
+  };
+  /** One tar member: a header (name, typeflag, size) and its data, padded to 512. */
+  const member = (name: string, typeflag: string, data: Uint8Array) => {
+    const h = new Uint8Array(512);
+    h.set(enc(name), 0);
+    h.set(enc(`${data.length.toString(8).padStart(11, "0")}\0`), 124);
+    h[156] = typeflag.charCodeAt(0);
+    h.set(enc("ustar\0"), 257);
+    const body = new Uint8Array(Math.ceil(data.length / 512) * 512);
+    body.set(data);
+    return [h, body];
+  };
+  const tar = (parts: Uint8Array[]) => {
+    const all = [...parts, new Uint8Array(1024)];
+    const out = new Uint8Array(all.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of all) (out.set(p, at), (at += p.length));
+    return out;
+  };
+
+  test("a gzipped key tar is refused, whatever its name", async () => {
+    const t = tar(member("anyone-site/hs_ed25519_secret_key", "0", keyFile()));
+    const sys = new FakeSys().seedFile("/s/keys.tar.gz", gzipSync(t)).seedFile("/s/innocent.dat", gzipSync(t));
+    const f = await scanSite(sys, "/s");
+    expect(f.filter((x) => x.kind === "secret-key").map((x) => x.file)).toEqual(["innocent.dat", "keys.tar.gz"]);
+  });
+
+  test("a gzipped tar without keys is fine", async () => {
+    const sys = new FakeSys().seedFile("/s/photos.tar.gz", gzipSync(tar(member("a.jpg", "0", enc("jpeg bytes")))));
+    expect(await scanSite(sys, "/s")).toEqual([]);
+  });
+
+  test("a gzip bomb, or corrupt gzip data, is a warning (never clean), quickly", async () => {
+    const sys = new FakeSys().seedFile("/s/bomb.tar.gz", gzipSync(new Uint8Array(200 << 20))).seedFile("/s/bad.gz", new Uint8Array([0x1f, 0x8b, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
+    const t0 = performance.now();
+    const f = await scanSite(sys, "/s");
+    expect(performance.now() - t0).toBeLessThan(2_000);
+    expect(f).toEqual([
+      { level: "warn", kind: "archive-unchecked", file: "bad.gz", detail: "could not check this archive for keys" },
+      { level: "warn", kind: "archive-unchecked", file: "bomb.tar.gz", detail: "could not check this archive for keys" },
+    ]);
+  });
+
+  test("a key anywhere in the bytes: pax-header tar, key at an offset", async () => {
+    const pax = tar([
+      ...member("PaxHeader/k", "x", enc("51 path=anyone-site/hs_ed25519_secret_key_long_name\n")),
+      ...member("anyone-site/hs_ed25519_sec", "0", keyFile()),
+    ]);
+    const shifted = new Uint8Array(200);
+    shifted.set(keyFile(), 37);
+    const sys = new FakeSys().seedFile("/s/a.tar", pax).seedFile("/s/b.bin", shifted).seedFile("/s/c.txt", "not a key");
+    expect((await scanSite(sys, "/s")).map((x) => [x.kind, x.file])).toEqual([
+      ["secret-key", "a.tar"],
+      ["secret-key", "b.bin"],
     ]);
   });
 });

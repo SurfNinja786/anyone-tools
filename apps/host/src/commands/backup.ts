@@ -31,6 +31,11 @@ const NO_LINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
 /** chown is not supported here (vfat, NFS root squash); the mode check afterwards reports it. */
 const NO_CHOWN = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "EINVAL"]);
 
+/** The build tar in PATHS.stateTmpDir: keys-<ms since the epoch>-<uuid>.tar. */
+const TEMP_TAR = /^keys-(\d{1,15})-[0-9a-f-]{36}\.tar$/;
+/** A temp tar this old (or dated this far ahead: the clock stepped back) is left over and removed. */
+const STALE_TEMP_MS = 60 * 60_000;
+
 const inside = (path: string, dir: string) => path === dir || path.startsWith(`${dir}/`);
 const code = (e: unknown) => (e as { code?: unknown } | null)?.code;
 const exists = (out: string) => new BackupError(`${out} already exists; choose another name, or pass --force to overwrite it`);
@@ -79,8 +84,14 @@ export async function backupKeys(ctx: Ctx, file: string, force: boolean): Promis
   await sys.mkdir(PATHS.stateTmpDir, 0o700);
   await sys.chmod(PATHS.stateTmpDir, 0o700); // both refuse a symlink (ELOOP)
   await sys.chown(PATHS.stateTmpDir, 0, 0);
+  // Left by an interrupted run. The time is in the name (FileInfo has no mtime), as for update's temp
+  // binaries; a recent one may belong to a backup running right now, so only stale ones go.
+  const now = sys.now();
   for (const name of await sys.readdir(PATHS.stateTmpDir)) {
-    if (/^keys-.*\.tar$/.test(name)) await sys.rm(posix.join(PATHS.stateTmpDir, name)); // left by an interrupted run
+    const m = TEMP_TAR.exec(name);
+    if (!m) continue;
+    const ts = Number(m[1]);
+    if (now - ts >= STALE_TEMP_MS || ts > now + STALE_TEMP_MS) await sys.rm(posix.join(PATHS.stateTmpDir, name));
   }
   const chownRoot = async (p: string) => {
     try {
@@ -90,7 +101,7 @@ export async function backupKeys(ctx: Ctx, file: string, force: boolean): Promis
     }
   };
 
-  const tmp = posix.join(PATHS.stateTmpDir, `keys-${crypto.randomUUID()}.tar`);
+  const tmp = posix.join(PATHS.stateTmpDir, `keys-${now}-${crypto.randomUUID()}.tar`);
   const sibling = posix.join(dir, `.${posix.basename(out)}.${crypto.randomUUID()}.tmp`);
   try {
     await sys.writeFile(tmp, "", 0o600, { exclusive: true }); // tar keeps an existing file's mode

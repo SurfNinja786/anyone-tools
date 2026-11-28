@@ -222,3 +222,18 @@ describe("publishSite", () => {
     expect(await sys.readdir(PATHS.releasesDir)).toContain("keep-me");
   });
 });
+
+describe("hidden-service keys (Phase 5b, item 0)", () => {
+  test("an entry named hs_ed25519_secret_key is refused, file or folder, before anything is written", async () => {
+    for (const seed of [
+      (s: FakeSys) => s.seedFile("/home/me/site/keys/hs_ed25519_secret_key", "k"),
+      (s: FakeSys) => s.seedDir("/home/me/site/hs_ed25519_secret_key"),
+    ]) {
+      const sys = src();
+      seed(sys);
+      const before = sys.paths();
+      await expect(publishSite(sys, "/home/me/site", { now: T0 })).rejects.toThrow(/hidden-service key/);
+      expect(sys.paths()).toEqual(before);
+    }
+  });
+});

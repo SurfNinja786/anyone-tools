@@ -32,7 +32,8 @@ describe("backup-keys", () => {
     expect(await backupCommand(t.ctx, parseArgs(["backup-keys", "keys.tar"]))).toBe(0);
     const tar = sys.calls.find((c) => c.cmd === "tar")!;
     expect(tar.args.slice(0, 3)).toEqual(["-C", PATHS.anonDataDir, "-cf"]);
-    expect(tar.args[3]).toMatch(new RegExp(`^${PATHS.stateTmpDir}/keys-[0-9a-f-]{36}\\.tar$`));
+    expect(tar.args[3]).toBe(`${PATHS.stateTmpDir}/keys-${sys.now()}-${tar.args[3]!.slice(-40, -4)}.tar`);
+    expect(tar.args[3]).toMatch(new RegExp(`^${PATHS.stateTmpDir}/keys-\\d+-[0-9a-f-]{36}\\.tar$`));
     expect(tar.args[4]).toBe("anyone-site");
     expect(tar.opts?.timeoutMs).toBe(TIMEOUTS.tar);
     expect(sys.text("/root/keys.tar")).toBe("TAR");
@@ -202,13 +203,16 @@ describe("backup-keys", () => {
     expect(t3.out.join("\n")).not.toContain("owned by uid");
   });
 
-  test("stale keys-*.tar files in the temp folder are removed first; other files are kept", async () => {
-    const sys = keysSys()
-      .seedDir(PATHS.stateTmpDir, 0o700)
-      .seedFile(`${PATHS.stateTmpDir}/keys-old.tar`, "old key tar", 0o600)
-      .seedFile(`${PATHS.stateTmpDir}/other`, "x", 0o600);
+  test("temp tars at least 1 h old, or dated in the future, are removed first; newer ones and other files are kept", async () => {
+    const sys = keysSys().seedDir(PATHS.stateTmpDir, 0o700);
+    const now = sys.now();
+    const u = "0123abcd-0000-4000-8000-000000000000";
+    const name = (ts: number) => `keys-${ts}-${u}.tar`;
+    for (const n of [name(now - 3_600_000), name(now - 3_599_000), name(now + 3_600_001), name(now + 60_000), "keys-unknown.tar", "other"]) {
+      sys.seedFile(`${PATHS.stateTmpDir}/${n}`, "x", 0o600);
+    }
     await backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", "/root/k.tar"]));
-    expect(await tmpLeft(sys)).toEqual(["other"]);
+    expect(await tmpLeft(sys)).toEqual([name(now - 3_599_000), name(now + 60_000), "keys-unknown.tar", "other"].sort());
   });
 
   test("the restore steps shell-quote the file name", async () => {
