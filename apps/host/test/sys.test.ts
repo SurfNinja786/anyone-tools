@@ -59,6 +59,21 @@ describe("sys helpers", () => {
     expect(await sys.readdir("/etc/x")).toEqual(["conf"]);
   });
 
+  test("writeFileAtomic creates its temp file exclusively and syncs the directory after the rename", async () => {
+    const sys = new FakeSys().seedFile("/etc/x/conf", "old", 0o644);
+    const writes: { path: string; exclusive?: boolean }[] = [];
+    const realWrite = sys.writeFile.bind(sys);
+    sys.writeFile = async (path, data, mode, opts) => {
+      writes.push({ path, exclusive: opts?.exclusive });
+      return realWrite(path, data, mode, opts);
+    };
+    await writeFileAtomic(sys, "/etc/x/conf", "new", 0o600);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.path).toMatch(/^\/etc\/x\/\.conf\.[0-9a-f-]{36}\.tmp$/);
+    expect(writes[0]!.exclusive).toBe(true);
+    expect(sys.syncedDirs).toEqual(["/etc/x"]);
+  });
+
   test("writeFileAtomic removes its temp file when the rename fails", async () => {
     const sys = new FakeSys().seedDir("/etc/x/conf/inner"); // target is a non-empty dir: rename fails
     sys.seedFile("/etc/x/conf/inner/f", "");

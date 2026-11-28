@@ -316,6 +316,144 @@ for (const impl of impls) {
       });
     });
 
+    describe("writeFile exclusive and fsyncDir", () => {
+      test("exclusive creates a new file with exactly `mode`", async () => {
+        await withUmask(0o077, async () => {
+          await sys.writeFile(p("n"), "new", 0o640, { exclusive: true });
+          expect((await sys.stat(p("n")))?.mode).toBe(0o640);
+          expect(await readText(sys, p("n"))).toBe("new");
+        });
+      });
+
+      test("exclusive refuses an existing file, and a symlink even when dangling, with EEXIST", async () => {
+        await sys.writeFile(p("f"), "keep", 0o644);
+        await sys.symlink(p("nowhere"), p("l"));
+        await expect(sys.writeFile(p("f"), "x", 0o644, { exclusive: true })).rejects.toMatchObject({ code: "EEXIST" });
+        await expect(sys.writeFile(p("l"), "x", 0o644, { exclusive: true })).rejects.toMatchObject({ code: "EEXIST" });
+        expect(await readText(sys, p("f"))).toBe("keep");
+        expect(await sys.exists(p("nowhere"))).toBe(false);
+      });
+
+      test("fsyncDir accepts a directory and refuses a file or a missing path", async () => {
+        await sys.mkdir(p("d"), 0o755);
+        await sys.writeFile(p("f"), "", 0o644);
+        await sys.fsyncDir(p("d"));
+        await expect(sys.fsyncDir(p("f"))).rejects.toMatchObject({ code: "ENOTDIR" });
+        await expect(sys.fsyncDir(p("none"))).rejects.toMatchObject({ code: "ENOENT" });
+      });
+    });
+
+    describe("readFileNoFollow", () => {
+      test("reads a regular file up to and including maxBytes", async () => {
+        await sys.writeFile(p("f"), "12345", 0o600);
+        expect(new TextDecoder().decode(await sys.readFileNoFollow(p("f"), { maxBytes: 5 }))).toBe("12345");
+      });
+
+      test("a file over maxBytes gives EFBIG", async () => {
+        await sys.writeFile(p("f"), "123456", 0o600);
+        await expect(sys.readFileNoFollow(p("f"), { maxBytes: 5 })).rejects.toMatchObject({ code: "EFBIG" });
+      });
+
+      test("a symlink gives ELOOP, a directory EISDIR, a missing path ENOENT", async () => {
+        await sys.writeFile(p("f"), "secret", 0o600);
+        await sys.symlink("f", p("l"));
+        await sys.mkdir(p("d"), 0o755);
+        await expect(sys.readFileNoFollow(p("l"), { maxBytes: 100 })).rejects.toMatchObject({ code: "ELOOP" });
+        await expect(sys.readFileNoFollow(p("d"), { maxBytes: 100 })).rejects.toMatchObject({ code: "EISDIR" });
+        await expect(sys.readFileNoFollow(p("none"), { maxBytes: 100 })).rejects.toMatchObject({ code: "ENOENT" });
+      });
+
+      test("follows symlinked parent directories", async () => {
+        await sys.mkdir(p("real"), 0o755);
+        await sys.writeFile(p("real/f"), "ok", 0o644);
+        await sys.symlink("real", p("alias"));
+        expect(new TextDecoder().decode(await sys.readFileNoFollow(p("alias/f"), { maxBytes: 10 }))).toBe("ok");
+      });
+    });
+
+    describe("copyFileNoFollow", () => {
+      test("copies bytes to a new file with exactly `mode` and returns the size", async () => {
+        await withUmask(0o077, async () => {
+          const data = new Uint8Array(200_000).map((_, i) => i % 251);
+          await sys.writeFile(p("src"), data, 0o755);
+          expect(await sys.copyFileNoFollow(p("src"), p("dst"), 0o644)).toBe(200_000);
+          expect((await sys.stat(p("dst")))?.mode).toBe(0o644);
+          expect(await sys.readFile(p("dst"))).toEqual(data);
+        });
+      });
+
+      test("a symlink source gives ELOOP and creates nothing", async () => {
+        await sys.writeFile(p("secret"), "s", 0o600);
+        await sys.symlink("secret", p("l"));
+        await expect(sys.copyFileNoFollow(p("l"), p("dst"), 0o644)).rejects.toMatchObject({ code: "ELOOP" });
+        expect(await sys.exists(p("dst"))).toBe(false);
+      });
+
+      test("a directory source gives EISDIR, a missing one ENOENT", async () => {
+        await sys.mkdir(p("d"), 0o755);
+        await expect(sys.copyFileNoFollow(p("d"), p("dst"), 0o644)).rejects.toMatchObject({ code: "EISDIR" });
+        await expect(sys.copyFileNoFollow(p("none"), p("dst"), 0o644)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await sys.exists(p("dst"))).toBe(false);
+      });
+
+      test("an existing destination, file or symlink, gives EEXIST and is left alone", async () => {
+        await sys.writeFile(p("src"), "new", 0o644);
+        await sys.writeFile(p("dst"), "old", 0o600);
+        await sys.symlink(p("victim"), p("ldst"));
+        await expect(sys.copyFileNoFollow(p("src"), p("dst"), 0o644)).rejects.toMatchObject({ code: "EEXIST" });
+        await expect(sys.copyFileNoFollow(p("src"), p("ldst"), 0o644)).rejects.toMatchObject({ code: "EEXIST" });
+        expect(await readText(sys, p("dst"))).toBe("old");
+        expect(await sys.exists(p("victim"))).toBe(false);
+      });
+    });
+
+    describe("withLock", () => {
+      test("runs fn, returns its value, and removes the lock even when fn throws", async () => {
+        expect(await sys.withLock(p("lock"), async () => (await sys.exists(p("lock"))) && "held")).toBe("held");
+        expect(await sys.exists(p("lock"))).toBe(false);
+        await expect(sys.withLock(p("lock"), async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+        expect(await sys.exists(p("lock"))).toBe(false);
+      });
+
+      test("a concurrent attempt waits for the holder", async () => {
+        const order: string[] = [];
+        let release!: () => void;
+        const gate = new Promise<void>((r) => (release = r));
+        const first = sys.withLock(p("lock"), async () => {
+          order.push("first in");
+          await gate;
+          order.push("first out");
+        });
+        await Bun.sleep(20);
+        const second = sys.withLock(p("lock"), async () => void order.push("second in"));
+        await Bun.sleep(150);
+        expect(order).toEqual(["first in"]);
+        release();
+        await Promise.all([first, second]);
+        expect(order).toEqual(["first in", "first out", "second in"]);
+      });
+
+      test("a nested attempt on the same lock fails with EBUSY after its timeout", async () => {
+        const started = Date.now();
+        const err = await sys
+          .withLock(p("lock"), () => sys.withLock(p("lock"), async () => "inner", { timeoutMs: 200 }))
+          .catch((e) => e);
+        expect(err).toMatchObject({ code: "EBUSY" });
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(await sys.exists(p("lock"))).toBe(false);
+      });
+
+      test("a lock held by a live process is respected", async () => {
+        await sys.writeFile(p("lock"), `${process.pid}\n`, 0o600);
+        await expect(sys.withLock(p("lock"), async () => "x", { timeoutMs: 150 })).rejects.toMatchObject({ code: "EBUSY" });
+        expect(await readText(sys, p("lock"))).toBe(`${process.pid}\n`);
+      });
+
+      test("a missing parent directory gives ENOENT", async () => {
+        await expect(sys.withLock(p("none/lock"), async () => "x")).rejects.toMatchObject({ code: "ENOENT" });
+      });
+    });
+
     describe("symlink", () => {
       test("an existing path gives EEXIST", async () => {
         await sys.writeFile(p("f"), "", 0o644);

@@ -29,6 +29,8 @@ function norm(p: string): string {
 export class FakeSys implements Sys {
   readonly nodes = new Map<string, Node>();
   readonly calls: ExecCall[] = [];
+  /** Every directory passed to fsyncDir, in order. */
+  readonly syncedDirs: string[] = [];
   private handlers: ExecHandler[] = [];
   clock: number;
 
@@ -158,9 +160,10 @@ export class FakeSys implements Sys {
     return n.data.slice();
   }
 
-  async writeFile(path: string, data: string | Uint8Array, mode: number): Promise<void> {
+  async writeFile(path: string, data: string | Uint8Array, mode: number, opts: { exclusive?: boolean } = {}): Promise<void> {
     const key = this.target(path);
     const existing = this.nodes.get(key);
+    if (existing && opts.exclusive) throw fsError("EEXIST", path);
     if (existing?.kind === "symlink") throw fsError("ELOOP", path);
     if (existing?.kind === "dir") throw fsError("EISDIR", path);
     const bytes = typeof data === "string" ? enc.encode(data) : data.slice();
@@ -168,6 +171,55 @@ export class FakeSys implements Sys {
       existing.data = bytes; // same inode: owner kept, mode replaced
       existing.mode = mode;
     } else this.nodes.set(key, { kind: "file", data: bytes, mode, uid: 0, gid: 0 });
+  }
+
+  private regularNoFollow(path: string): Extract<Node, { kind: "file" }> {
+    const [, n] = this.lookup(path, false);
+    if (n.kind === "symlink") throw fsError("ELOOP", path);
+    if (n.kind === "dir") throw fsError("EISDIR", path);
+    return n;
+  }
+
+  async readFileNoFollow(path: string, opts: { maxBytes: number }): Promise<Uint8Array> {
+    const n = this.regularNoFollow(path);
+    if (n.data.length > opts.maxBytes) throw fsError("EFBIG", path);
+    return n.data.slice();
+  }
+
+  async copyFileNoFollow(src: string, dst: string, mode: number): Promise<number> {
+    const n = this.regularNoFollow(src);
+    const key = this.target(dst);
+    if (this.nodes.has(key)) throw fsError("EEXIST", dst);
+    this.nodes.set(key, { kind: "file", data: n.data.slice(), mode, uid: 0, gid: 0 });
+    return n.data.length;
+  }
+
+  async fsyncDir(path: string): Promise<void> {
+    const [, n] = this.lookup(path, true);
+    if (n.kind !== "dir") throw fsError("ENOTDIR", path);
+    this.syncedDirs.push(norm(path));
+  }
+
+  /** Like realSys: an exclusive lock file holding a pid, polled every 5 ms (real time). Never stale. */
+  async withLock<T>(path: string, fn: () => Promise<T>, opts: { timeoutMs?: number } = {}): Promise<T> {
+    const deadline = Date.now() + (opts.timeoutMs ?? 10_000);
+    for (;;) {
+      try {
+        await this.writeFile(path, `${process.pid}\n`, 0o600, { exclusive: true });
+        break;
+      } catch (e) {
+        if ((e as { code?: string }).code !== "EEXIST") throw e;
+        if (Date.now() >= deadline) throw fsError("EBUSY", path);
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    }
+    const mine = this.nodes.get(this.resolve(path, false));
+    try {
+      return await fn();
+    } finally {
+      const key = this.resolve(path, false);
+      if (this.nodes.get(key) === mine) this.nodes.delete(key);
+    }
   }
 
   async mkdir(path: string, mode: number): Promise<void> {

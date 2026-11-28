@@ -43,10 +43,32 @@ export interface Sys {
   /** Follows symlinks. */
   readFile(path: string): Promise<Uint8Array>;
   /**
-   * Creates or truncates; the file ends with exactly `mode`, whatever the umask. A symlink at
-   * `path` is refused with ELOOP (O_NOFOLLOW); mode and data land on the inode that was opened.
+   * Creates or truncates; the file ends with exactly `mode`, whatever the umask, and is fsynced.
+   * A symlink at `path` is refused with ELOOP (O_NOFOLLOW); mode and data land on the inode that
+   * was opened. `exclusive` (O_EXCL): anything already at `path`, a symlink included, gives EEXIST.
    */
-  writeFile(path: string, data: string | Uint8Array, mode: number): Promise<void>;
+  writeFile(path: string, data: string | Uint8Array, mode: number, opts?: { exclusive?: boolean }): Promise<void>;
+  /**
+   * Reads a regular file without following a symlink at `path` (ELOOP). A directory gives EISDIR,
+   * any other non-regular file EINVAL, and more than `maxBytes` EFBIG. Use it for any file a
+   * non-root user could have planted or swapped (site folders, backups).
+   */
+  readFileNoFollow(path: string, opts: { maxBytes: number }): Promise<Uint8Array>;
+  /**
+   * Streams `src` (opened O_NOFOLLOW, checked to be a regular file: ELOOP, EISDIR, EINVAL) into a
+   * NEW file `dst` (O_EXCL|O_NOFOLLOW: EEXIST if anything is there) with exactly `mode`, then
+   * fsyncs it. A failed copy removes `dst`. Returns the bytes copied.
+   */
+  copyFileNoFollow(src: string, dst: string, mode: number): Promise<number>;
+  /** fsyncs a directory, so a rename or create inside it survives a power cut. ENOTDIR for a file. */
+  fsyncDir(path: string): Promise<void>;
+  /**
+   * Runs `fn` holding an exclusive lock file at `path` (created O_EXCL, holding our pid), removed
+   * afterwards. Waits up to `timeoutMs` (default 10 s), then throws EBUSY. A lock whose pid is dead
+   * and that is over an hour old is stale and taken over. Not re-entrant: a nested call on the
+   * same path waits and fails.
+   */
+  withLock<T>(path: string, fn: () => Promise<T>, opts?: { timeoutMs?: number }): Promise<T>;
   /** Recursive; an existing directory is fine. A directory it creates ends with exactly `mode`. */
   mkdir(path: string, mode: number): Promise<void>;
   /** lstat-based: true for a dangling symlink. */
@@ -110,14 +132,19 @@ export async function readTextIfExists(sys: Sys, path: string): Promise<string |
   }
 }
 
-/** Writes a temp file beside `path` with `mode`, then renames it over `path`. */
+/**
+ * Writes a new temp file beside `path` (exclusive, no-follow, fsynced) with `mode`, renames it
+ * over `path`, then fsyncs the directory so the rename is durable.
+ */
 export async function writeFileAtomic(sys: Sys, path: string, data: string | Uint8Array, mode: number): Promise<void> {
-  const tmp = posix.join(posix.dirname(path), `.${posix.basename(path)}.${crypto.randomUUID()}.tmp`);
+  const dir = posix.dirname(path);
+  const tmp = posix.join(dir, `.${posix.basename(path)}.${crypto.randomUUID()}.tmp`);
   try {
-    await sys.writeFile(tmp, data, mode);
+    await sys.writeFile(tmp, data, mode, { exclusive: true });
     await sys.rename(tmp, path);
   } catch (e) {
     await sys.rm(tmp).catch(() => {}); // keep the original error
     throw e;
   }
+  await sys.fsyncDir(dir);
 }
