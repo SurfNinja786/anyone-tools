@@ -156,6 +156,14 @@ describe("realNet", () => {
     expect(called).toBe(true);
   });
 
+  test("httpsPost sends the caller's headers, User-Agent included, as given", async () => {
+    let sent: Headers | null = null;
+    const net = realNet({ dial: noDial, fetchImpl: async (_u, init) => ((sent = new Headers(init.headers)), new Response("")) });
+    await net.httpsPost("https://a.example/", "x", { headers: { Title: "Server alert", "User-Agent": "ntfy" }, timeoutMs: 1000 });
+    expect(sent!.get("user-agent")).toBe("ntfy");
+    expect(sent!.get("title")).toBe("Server alert");
+  });
+
   test("httpsPost refuses plain http before fetching", async () => {
     let called = false;
     const net = realNet({ dial: noDial, fetchImpl: async () => ((called = true), new Response("")) });

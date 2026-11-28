@@ -168,4 +168,19 @@ describe("exact request bytes", () => {
         Buffer.from("hi ✓").toString("latin1"),
     ]);
   });
+
+  test("userAgent replaces the default User-Agent value; nothing else changes", async () => {
+    seen.length = 0;
+    await httpRequest(capturing, "h", "/t", { method: "POST", body: "x", userAgent: "ntfy", timeoutMs: 2000, readBody: true });
+    expect(seen[0]).toStartWith("POST /t HTTP/1.1\r\nHost: h\r\nUser-Agent: ntfy\r\nAccept: */*\r\n");
+  });
+
+  test("a userAgent with a control character is refused before dialing", async () => {
+    let dialed = false;
+    const d: Dial = () => ((dialed = true), Promise.reject(new Error("no")));
+    await expect(httpRequest(d, "h", "/", { userAgent: "a\r\nX: y", timeoutMs: 1000, readBody: false })).rejects.toThrow(/user agent/);
+    await expect(httpRequest(d, "h", "/", { userAgent: "", timeoutMs: 1000, readBody: false })).rejects.toThrow(/user agent/);
+    expect(dialed).toBe(false);
+  });
 });
+

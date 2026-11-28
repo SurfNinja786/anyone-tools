@@ -30,6 +30,8 @@ export interface HttpRequestOptions extends HttpGetOptions {
    * Accept are set by httpRequest and cannot be overridden.
    */
   headers?: Record<string, string>;
+  /** User-Agent value (printable ASCII, 1-512 chars). Default "anyone-tools". */
+  userAgent?: string;
 }
 
 /** Cap on a request body: alerts are a sentence, not an upload. */
@@ -47,6 +49,8 @@ function buildRequest(host: string, path: string, opts: HttpRequestOptions): str
   const body = opts.body ?? "";
   const bodyBytes = Buffer.byteLength(body, "utf8");
   if (bodyBytes > MAX_REQUEST_BODY_BYTES) throw new Error(`request body too large: ${bodyBytes} bytes`);
+  const userAgent = opts.userAgent ?? "anyone-tools";
+  if (userAgent.length === 0 || !HEADER_VALUE.test(userAgent)) throw new Error("invalid user agent");
   const extra = Object.entries(opts.headers ?? {});
   if (extra.length > MAX_EXTRA_HEADERS) throw new Error("too many request headers");
   let headerLines = "";
@@ -66,7 +70,7 @@ function buildRequest(host: string, path: string, opts: HttpRequestOptions): str
     headerLines += `Content-Length: ${bodyBytes}\r\n`;
   }
   return (
-    `${method} ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\n` +
+    `${method} ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: ${userAgent}\r\nAccept: */*\r\n` +
     `${headerLines}Connection: close\r\n\r\n${body}`
   );
 }

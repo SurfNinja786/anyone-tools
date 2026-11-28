@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:http";
 import net, { type AddressInfo } from "node:net";
 import {
   ALERT_ATTEMPTS,
+  ALERT_USER_AGENT,
   AlertError,
   alertWarning,
   DEFAULT_ALERT_SERVER,
@@ -13,6 +14,7 @@ import {
   NTFY_SH_WARNING,
   parseAlertServer,
   sendAlert,
+  SERVER_ALERT,
   SOCKS_TIMEOUT_MS,
   subscribeUrl,
   TEST_ALERT,
@@ -51,14 +53,15 @@ describe("parseAlertServer", () => {
 });
 
 describe("alertWarning", () => {
-  test("ntfy.sh gets the exact spec text", () => {
-    expect(NTFY_SH_WARNING).toBe("ntfy.sh will see this server's IP address. Visitors to your site still cannot.");
+  test("ntfy.sh: IP, timing and linkability, and the .anyone way out", () => {
+    expect(NTFY_SH_WARNING).toBe(
+      "ntfy.sh will see this server's IP address, and can see when your site goes down, which could let it link this server to your site. " +
+        "Visitors still cannot see your IP. To avoid this, use a ntfy server with a .anyone address.",
+    );
     expect(alertWarning(parseAlertServer("https://ntfy.sh"))).toBe(NTFY_SH_WARNING);
   });
   test("another clearnet server gets the same warning with its own name", () => {
-    expect(alertWarning(parseAlertServer("https://ntfy.example.org"))).toBe(
-      "ntfy.example.org will see this server's IP address. Visitors to your site still cannot.",
-    );
+    expect(alertWarning(parseAlertServer("https://ntfy.example.org"))).toBe(NTFY_SH_WARNING.replace("ntfy.sh", "ntfy.example.org"));
   });
   test("a .anyone server needs no warning", () => {
     expect(alertWarning(parseAlertServer(`http://${HS}`))).toBeNull();
@@ -89,11 +92,21 @@ describe("subscribeUrl", () => {
 });
 
 describe("alert text", () => {
-  test("never contains an address or a name", () => {
+  const FORBIDDEN = /anon|nginx|anyone|\.anyone|site/i;
+  test("one generic message for every alert, the test alert included", () => {
+    expect(SERVER_ALERT).toEqual({ title: "Server alert", body: "Your server needs attention. Log in and check its status." });
+    expect(DOWN_ALERT).toEqual(SERVER_ALERT);
+    expect(TEST_ALERT).toEqual(SERVER_ALERT);
+  });
+  test("never names the software, the network or the site", () => {
     for (const m of [DOWN_ALERT, TEST_ALERT]) {
-      expect(m.title + m.body).not.toMatch(/\.anyone/);
+      expect(m.title + m.body).not.toMatch(FORBIDDEN);
       expect(m.title).toMatch(/^[\x20-\x7e]+$/); // safe as an HTTP header
     }
+  });
+  test("the User-Agent is pinned and generic", () => {
+    expect(ALERT_USER_AGENT).toBe("ntfy");
+    expect(ALERT_USER_AGENT).not.toMatch(FORBIDDEN);
   });
 });
 
@@ -101,7 +114,11 @@ describe("sendAlert over HTTPS", () => {
   test("POSTs the body to server/topic with a Title header", async () => {
     const n = fakeNet({ post: () => 200 });
     await sendAlert(n, { enabled: true, server: "https://ntfy.sh", topic: TOPIC }, DOWN_ALERT);
-    expect(n.posts).toEqual([{ url: `https://ntfy.sh/${TOPIC}`, body: DOWN_ALERT.body, headers: { Title: DOWN_ALERT.title } }]);
+    expect(n.posts).toEqual([
+      { url: `https://ntfy.sh/${TOPIC}`, body: DOWN_ALERT.body, headers: { Title: DOWN_ALERT.title, "User-Agent": "ntfy" } },
+    ]);
+    const sent = JSON.stringify(n.posts);
+    expect(sent.replace(TOPIC, "")).not.toMatch(/anon|nginx|anyone/i);
   });
   test("a non-2xx answer is an AlertError", async () => {
     const n = fakeNet({ post: () => 429 });
@@ -117,13 +134,19 @@ describe("sendAlert over HTTPS", () => {
 describe("sendAlert over SOCKS", () => {
   let server: Server;
   let port = 0;
-  const seen: { method?: string; url?: string; title?: string; body: string }[] = [];
+  const seen: { method?: string; url?: string; title?: string; ua?: string; body: string }[] = [];
   beforeAll(async () => {
     server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
-        seen.push({ method: req.method, url: req.url, title: req.headers["title"] as string, body: Buffer.concat(chunks).toString() });
+        seen.push({
+          method: req.method,
+          url: req.url,
+          title: req.headers["title"] as string,
+          ua: req.headers["user-agent"],
+          body: Buffer.concat(chunks).toString(),
+        });
         res.writeHead(200, { "Content-Length": "2" });
         res.end("ok");
       });
@@ -148,7 +171,7 @@ describe("sendAlert over SOCKS", () => {
     await sendAlert(n, { enabled: true, server: `http://${HS}`, topic: TOPIC }, TEST_ALERT);
     expect(dialed).toEqual([HS]);
     expect(n.posts).toEqual([]);
-    expect(seen).toEqual([{ method: "POST", url: `/${TOPIC}`, title: TEST_ALERT.title, body: TEST_ALERT.body }]);
+    expect(seen).toEqual([{ method: "POST", url: `/${TOPIC}`, title: TEST_ALERT.title, ua: "ntfy", body: TEST_ALERT.body }]);
   });
 });
 
