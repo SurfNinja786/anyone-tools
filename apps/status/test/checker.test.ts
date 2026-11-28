@@ -44,4 +44,20 @@ describe("checkSites", () => {
     expect(rows.length).toBe(8);
     expect(peak).toBe(2);
   });
+
+  test("concurrency NaN still checks every site", async () => {
+    const many = Array.from({ length: 5 }, (_, i) => ({ domain: `s${i}.anyone`, address: `a${i}` }));
+    const rows = await checkSites(many, async () => ({ status: 200, ms: 1 }), { concurrency: NaN, now: () => 1 });
+    expect(rows.map((r) => r.domain)).toEqual(many.map((e) => e.domain));
+  });
+
+  test("results are in input order even when later sites finish first", async () => {
+    const many = Array.from({ length: 6 }, (_, i) => ({ domain: `s${i}.anyone`, address: `a${i}` }));
+    const probe: Probe = async (address) => {
+      await Bun.sleep(5 * (6 - Number(address.slice(1))));
+      return { status: 200, ms: 1 };
+    };
+    const rows = await checkSites(many, probe, { concurrency: 3, now: () => 1 });
+    expect(rows.map((r) => r.domain)).toEqual(many.map((e) => e.domain));
+  });
 });
