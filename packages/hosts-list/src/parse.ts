@@ -33,7 +33,8 @@ function fail(message: string): never {
 
 function parseUtc(s: string): Date {
   const d = new Date(`${s.replace(" ", "T")}Z`);
-  if (Number.isNaN(d.getTime())) fail(`bad timestamp: ${s}`);
+  // Reject values Date silently normalizes, such as 2026-02-31 -> 2026-03-03.
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 19).replace("T", " ") !== s) fail(`bad timestamp: ${s}`);
   return d;
 }
 

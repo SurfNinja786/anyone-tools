@@ -60,4 +60,12 @@ describe("parseHostsDocument", () => {
   test("rejects legacy unsigned format", () => {
     expect(parseError("anondrop.anyone c2ufao.anyone\n").code).toBe("parse");
   });
+
+  test("rejects timestamps that would roll over", () => {
+    for (const ts of ["2026-02-31 00:00:00", "2026-11-27 24:00:00", "2026-11-27 23:60:00", "2026-13-01 00:00:00"]) {
+      const err = parseError(fixture.replace("published 2026-11-27 23:25:34", `published ${ts}`));
+      expect(err.code).toBe("parse");
+      expect(err.message).toContain("bad timestamp");
+    }
+  });
 });
