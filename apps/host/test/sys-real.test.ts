@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRealSys, EXEC_TRUNCATED_MARKER, MAX_EXEC_OUTPUT_BYTES, realSys } from "../src/sys-real";
+import { createRealSys, EXEC_TRUNCATED_MARKER, MAX_EXEC_OUTPUT_BYTES, parseStatStartTime, procStartTime, realSys } from "../src/sys-real";
 
 let dir = "";
 beforeAll(async () => {
@@ -95,27 +95,97 @@ describe("realSys", () => {
 describe("realSys.withLock stale locks", () => {
   const DEAD_PID = 0x3ffffffe; // above any Linux pid_max, so never alive
   const lockPath = () => join(dir, `stale-${crypto.randomUUID()}.lock`);
+  const twoHoursAgo = () => new Date(Date.now() - 2 * 3600_000);
 
-  test("takes over a lock whose pid is dead and that is over an hour old", async () => {
+  test("procStartTime reads field 22 of /proc/<pid>/stat, after the last ')'", async () => {
+    const mine = await procStartTime(process.pid);
+    expect(mine).toMatch(/^\d+$/);
+    expect(await procStartTime(process.pid)).toBe(mine);
+    expect(await procStartTime(DEAD_PID)).toBeNull();
+    expect(parseStatStartTime("123 (a) b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 19 20")).toBe("777");
+    expect(parseStatStartTime("garbage")).toBeNull();
+  });
+
+  test("the lock holds our pid and start time", async () => {
     const lock = lockPath();
-    await writeFile(lock, `${DEAD_PID}\n`);
-    const old = new Date(Date.now() - 2 * 3600_000);
-    await utimes(lock, old, old);
-    expect(await realSys.withLock(lock, async () => readFile(lock, "utf8"))).toBe(`${process.pid}\n`);
+    expect(await realSys.withLock(lock, async () => readFile(lock, "utf8"))).toBe(`${process.pid} ${await procStartTime(process.pid)}\n`);
     expect(await realSys.exists(lock)).toBe(false);
   });
 
-  test("leaves a dead pid's lock alone while it is under an hour old", async () => {
+  test("a dead pid's lock is stale at once, whatever its age", async () => {
     const lock = lockPath();
-    await writeFile(lock, `${DEAD_PID}\n`);
+    await writeFile(lock, `${DEAD_PID} 12345\n`);
+    const started = Date.now();
+    expect(await realSys.withLock(lock, async () => "got it", { timeoutMs: 200 })).toBe("got it");
+    expect(Date.now() - started).toBeLessThan(150);
+  });
+
+  test("a live pid with a different start time (a reused pid) is stale", async () => {
+    const lock = lockPath();
+    await writeFile(lock, `${process.pid} 1\n`);
+    expect(await realSys.withLock(lock, async () => "got it", { timeoutMs: 200 })).toBe("got it");
+  });
+
+  test("a live pid with its own start time is respected however old the file is", async () => {
+    const lock = lockPath();
+    await writeFile(lock, `${process.pid} ${await procStartTime(process.pid)}\n`);
+    await utimes(lock, twoHoursAgo(), twoHoursAgo());
     await expect(realSys.withLock(lock, async () => "x", { timeoutMs: 150 })).rejects.toMatchObject({ code: "EBUSY" });
   });
 
-  test("leaves a live pid's lock alone however old it is", async () => {
+  test("an empty or unreadable lock is respected for 30 s, then stale", async () => {
     const lock = lockPath();
-    await writeFile(lock, `${process.pid}\n`);
-    const old = new Date(Date.now() - 2 * 3600_000);
-    await utimes(lock, old, old);
+    await writeFile(lock, "");
     await expect(realSys.withLock(lock, async () => "x", { timeoutMs: 150 })).rejects.toMatchObject({ code: "EBUSY" });
+    const old = new Date(Date.now() - 31_000);
+    await utimes(lock, old, old);
+    expect(await realSys.withLock(lock, async () => "got it", { timeoutMs: 200 })).toBe("got it");
+  });
+
+  test("Ctrl-C (SIGINT) and SIGTERM while holding a lock remove it and exit 130 and 143", async () => {
+    const sysPath = join(import.meta.dir, "../src/sys-real.ts");
+    for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+      const lock = lockPath();
+      const script = `
+        import { realSys } from ${JSON.stringify(sysPath)};
+        await realSys.withLock(${JSON.stringify(lock)}, async () => {
+          process.kill(process.pid, ${JSON.stringify(signal)});
+          await new Promise(() => {});
+        });`;
+      const child = Bun.spawn([process.execPath, "-e", script], { stdout: "ignore", stderr: "pipe" });
+      expect(await child.exited).toBe(code);
+      expect(await realSys.exists(lock)).toBe(false);
+      const started = Date.now();
+      expect(await realSys.withLock(lock, async () => "next", { timeoutMs: 200 })).toBe("next");
+      expect(Date.now() - started).toBeLessThan(150);
+    }
+  });
+
+  test("the signal handler leaves a lock that is no longer ours alone", async () => {
+    const sysPath = join(import.meta.dir, "../src/sys-real.ts");
+    const lock = lockPath();
+    const script = `
+      import { rename, writeFile } from "node:fs/promises";
+      import { realSys } from ${JSON.stringify(sysPath)};
+      await realSys.withLock(${JSON.stringify(lock)}, async () => {
+        await rename(${JSON.stringify(lock)}, ${JSON.stringify(lock + ".mine")});
+        await writeFile(${JSON.stringify(lock)}, "someone else\\n");
+        process.kill(process.pid, "SIGTERM");
+        await new Promise(() => {});
+      });`;
+    const child = Bun.spawn([process.execPath, "-e", script], { stdout: "ignore", stderr: "pipe" });
+    expect(await child.exited).toBe(143);
+    expect(await readFile(lock, "utf8")).toBe("someone else\n");
+  });
+
+  test("signal handlers are removed when the last lock is released", async () => {
+    const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+    await realSys.withLock(lockPath(), async () => {
+      await realSys.withLock(lockPath(), async () => {
+        expect(process.listenerCount("SIGINT")).toBe(before[0]! + 1);
+      });
+      expect(process.listenerCount("SIGINT")).toBe(before[0]! + 1);
+    });
+    expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
   });
 });

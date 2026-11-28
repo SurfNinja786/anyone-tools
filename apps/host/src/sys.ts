@@ -76,10 +76,13 @@ export interface Sys {
   /** fsyncs a directory, so a rename or create inside it survives a power cut. ENOTDIR for a file. */
   fsyncDir(path: string): Promise<void>;
   /**
-   * Runs `fn` holding an exclusive lock file at `path` (created O_EXCL, holding our pid), removed
-   * afterwards. Waits up to `timeoutMs` (default 10 s), then throws EBUSY. A lock whose pid is dead
-   * and that is over an hour old is stale and taken over. Not re-entrant: a nested call on the
-   * same path waits and fails.
+   * Runs `fn` holding an exclusive lock file at `path` (created O_EXCL|O_NOFOLLOW, holding
+   * "<pid> <starttime>" from /proc/<pid>/stat), removed afterwards. Waits up to `timeoutMs`
+   * (default 10 s), then throws EBUSY. A lock is stale, and taken over at once, when its pid is
+   * dead or alive with another start time (a reused pid); age does not matter. An empty or
+   * unparsable lock (a crash between create and write) is stale after 30 s. While a lock is held,
+   * SIGINT and SIGTERM remove it (only if it is still the inode we created) and exit 130 or 143.
+   * Not re-entrant: a nested call on the same path waits and fails.
    */
   withLock<T>(path: string, fn: () => Promise<T>, opts?: { timeoutMs?: number }): Promise<T>;
   /** Recursive; an existing directory is fine. A directory it creates ends with exactly `mode`. */

@@ -1,4 +1,4 @@
-import { constants, type Stats } from "node:fs";
+import { constants, lstatSync, unlinkSync, type Stats } from "node:fs";
 import { chmod, lchown, link, lstat, mkdir, open, readdir, readFile, readlink, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { posix } from "node:path";
 import { isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
@@ -12,7 +12,7 @@ const CHUNK = 65_536;
 
 const LOCK_TIMEOUT_MS = 10_000;
 const LOCK_RETRY_MS = 50;
-const LOCK_STALE_MS = 60 * 60_000;
+const LOCK_UNWRITTEN_STALE_MS = 30_000;
 
 const errCode = (e: unknown): unknown => (e as { code?: unknown })?.code;
 
@@ -119,19 +119,51 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** Field 22 (starttime) of a /proc/<pid>/stat line. comm (field 2) may hold spaces and ")". */
+export function parseStatStartTime(stat: string): string | null {
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return null;
+  const v = stat.slice(close + 1).trim().split(/\s+/)[19]; // [0] is field 3
+  return v !== undefined && /^\d+$/.test(v) ? v : null;
+}
+
+/** A process's start time in clock ticks since boot, or null if it is gone or /proc is unreadable. */
+export async function procStartTime(pid: number): Promise<string | null> {
+  try {
+    return parseStatStartTime(await readFile(`/proc/${pid}/stat`, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** "<pid> <starttime>": the start time tells a live holder from a later process that reused its pid. */
+const LOCK_TOKEN = /^(\d{1,10}) (\d{1,20})\n?$/;
+
 /**
- * Removes the lock at `path` if it is stale: a regular file over an hour old whose pid is dead
- * (or never got written). It is renamed aside first and checked to be the same inode, so a lock
- * another process took meanwhile is put back (link, which never overwrites) instead of deleted.
- * Returns true when the caller should retry at once.
+ * A lock is stale when its pid is dead, or alive with another start time (pid reused); its age does
+ * not matter. Only an empty or unparsable file (a crash between create and write) is judged by
+ * age, after LOCK_UNWRITTEN_STALE_MS. A live pid whose start time cannot be read is respected.
+ */
+async function lockIsStale(path: string, mtimeMs: number): Promise<boolean> {
+  const text = await readFileNoFollow(path, 64).then((b) => new TextDecoder().decode(b), () => "");
+  const m = LOCK_TOKEN.exec(text);
+  if (!m) return Date.now() - mtimeMs > LOCK_UNWRITTEN_STALE_MS;
+  const pid = Number(m[1]);
+  if (!pidAlive(pid)) return true;
+  const started = await procStartTime(pid);
+  return started !== null && started !== m[2];
+}
+
+/**
+ * Removes the lock at `path` if it is stale. Another waiter may break the same stale lock and take
+ * a fresh one between our check and our removal, so the lock is renamed aside and checked to be
+ * the inode we judged; if not, it is put back with link(), which never overwrites. Returns true
+ * when the caller should retry at once.
  */
 async function breakStaleLock(path: string): Promise<boolean> {
-  const s = await lstat(path).catch(() => null);
+  const s = await lstat(path, { bigint: true }).catch(() => null);
   if (!s) return true;
-  if (!s.isFile() || Date.now() - s.mtimeMs < LOCK_STALE_MS) return false;
-  const text = await readFileNoFollow(path, 64).then((b) => new TextDecoder().decode(b), () => "");
-  const pid = /^\d{1,10}$/.test(text.trim()) ? Number(text.trim()) : 0;
-  if (pid > 0 && pidAlive(pid)) return false;
+  if (!s.isFile() || !(await lockIsStale(path, Number(s.mtimeMs)))) return false;
   const aside = `${path}.stale-${crypto.randomUUID()}`;
   try {
     await rename(path, aside);
@@ -139,14 +171,43 @@ async function breakStaleLock(path: string): Promise<boolean> {
     if (isNotFound(e)) return true;
     throw e;
   }
-  const moved = await lstat(aside);
-  if (moved.ino !== s.ino || moved.dev !== s.dev) {
-    await link(aside, path).catch(() => {}); // a fresh lock: put it back
-    await unlink(aside).catch(() => {});
-    return false;
-  }
-  await unlink(aside);
+  const moved = await lstat(aside, { bigint: true });
+  if (moved.ino !== s.ino || moved.dev !== s.dev) await link(aside, path).catch(() => {});
+  await unlink(aside).catch(() => {});
   return true;
+}
+
+/** Locks this process holds, so a signal handler can remove them before we exit. */
+const heldLocks = new Map<string, { dev: bigint; ino: bigint }>();
+
+function releaseHeldLocksAndExit(code: number): never {
+  for (const [path, id] of heldLocks) {
+    try {
+      const now = lstatSync(path, { bigint: true });
+      if (now.dev === id.dev && now.ino === id.ino) unlinkSync(path); // only the inode we created
+    } catch {
+      // gone already
+    }
+  }
+  process.exit(code);
+}
+const onSigint = () => releaseHeldLocksAndExit(130);
+const onSigterm = () => releaseHeldLocksAndExit(143);
+
+function trackLock(path: string, id: { dev: bigint; ino: bigint }): void {
+  if (heldLocks.size === 0) {
+    process.on("SIGINT", onSigint);
+    process.on("SIGTERM", onSigterm);
+  }
+  heldLocks.set(path, id);
+}
+
+function untrackLock(path: string): void {
+  heldLocks.delete(path);
+  if (heldLocks.size === 0) {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  }
 }
 
 async function withLock<T>(path: string, fn: () => Promise<T>, timeoutMs = LOCK_TIMEOUT_MS): Promise<T> {
@@ -161,27 +222,31 @@ async function withLock<T>(path: string, fn: () => Promise<T>, timeoutMs = LOCK_
       if (await breakStaleLock(path)) continue;
       if (Date.now() >= deadline) {
         const holder = await readFileNoFollow(path, 64).then((b) => new TextDecoder().decode(b).trim(), () => "");
-        throw sysError("EBUSY", path, `another anyone-host is running${holder ? ` (pid ${holder})` : ""}; lock held`);
+        throw sysError("EBUSY", path, `another anyone-host is running${holder ? ` (pid ${holder.split(" ")[0]})` : ""}; lock held`);
       }
       await Bun.sleep(LOCK_RETRY_MS);
     }
   }
-  let ino: number | bigint;
+  let id: { dev: bigint; ino: bigint };
   try {
-    await fh.writeFile(`${process.pid}\n`);
+    const st = await fh.stat({ bigint: true });
+    id = { dev: st.dev, ino: st.ino };
+    trackLock(path, id);
+    await fh.writeFile(`${process.pid} ${(await procStartTime(process.pid)) ?? "0"}\n`);
     await fh.sync();
-    ino = (await fh.stat()).ino;
   } catch (e) {
     await fh.close();
     await unlink(path).catch(() => {});
+    untrackLock(path);
     throw e;
   }
   await fh.close();
   try {
     return await fn();
   } finally {
-    const now = await lstat(path).catch(() => null);
-    if (now && now.ino === ino) await unlink(path).catch(() => {}); // only our own lock
+    const now = await lstat(path, { bigint: true }).catch(() => null);
+    if (now && now.ino === id.ino && now.dev === id.dev) await unlink(path).catch(() => {}); // only our own lock
+    untrackLock(path);
   }
 }
 
