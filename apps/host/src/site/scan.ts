@@ -105,10 +105,11 @@ const NAMED_ENTITIES: Record<string, string> = {
   apos: "'",
   colon: ":",
   sol: "/",
+  bsol: "\\",
   Tab: "\t",
   NewLine: "\n",
 };
-const ENTITY = /&(?:#(\d{1,10})|#[xX]([0-9a-fA-F]{1,8})|(amp|lt|gt|quot|apos|colon|sol|Tab|NewLine));?/g;
+const ENTITY = /&(?:#(\d{1,10})|#[xX]([0-9a-fA-F]{1,8})|(amp|lt|gt|quot|apos|colon|sol|bsol|Tab|NewLine));?/g;
 
 /** Decodes the entities that can hide a URL's scheme or slashes, with or without the semicolon. */
 export function decodeEntities(v: string): string {

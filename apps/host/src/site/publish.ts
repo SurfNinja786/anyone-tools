@@ -24,6 +24,12 @@ export interface PublishResult {
   pruned: string[];
 }
 
+/** The UTC second a release id names (its suffix ignored). */
+function releaseTime(id: string): number {
+  const d = (from: number, len: number) => Number(id.slice(from, from + len));
+  return Date.UTC(d(0, 4), d(4, 2) - 1, d(6, 2), d(9, 2), d(11, 2), d(13, 2));
+}
+
 export function releaseId(now: number): string {
   return `${new Date(now).toISOString().slice(0, 19).replace(/[-:]/g, "")}Z`;
 }
@@ -78,9 +84,13 @@ export async function publishSite(
       }
 
       // Above every release from the same second, never a freed (pruned) lower name, so ids keep sorting by age.
-      const base = releaseId(opts.now);
+      // Never before the newest release, even if the clock went back: a release that sorts below
+      // older ones would point `current` at the newest yet be the next one pruned.
+      const names = await sys.readdir(releases);
+      const newest = names.filter((n) => RELEASE_ID.test(n)).sort().at(-1);
+      const base = releaseId(newest ? Math.max(opts.now, releaseTime(newest)) : opts.now);
       let last = -1;
-      for (const name of await sys.readdir(releases)) {
+      for (const name of names) {
         if (name === base) last = Math.max(last, 0);
         else if (name.startsWith(`${base}-`) && RELEASE_ID.test(name)) last = Math.max(last, Number(name.slice(base.length + 1)));
       }

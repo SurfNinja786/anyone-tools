@@ -72,6 +72,8 @@ describe("extractHtmlUrls", () => {
     expect(extractHtmlUrls(`<img src="https&colon;&sol;&sol;x.example&#47b.png">`).resources).toEqual(["https://x.example/b.png"]);
     expect(extractHtmlUrls(`<a href="?a=1&amp;b=2&lt;&gt;&quot;&apos;">`).links).toEqual([`?a=1&b=2<>"'`]);
     expect(extractHtmlUrls(`<img src="&#99999999;&#0;x">`).resources).toEqual(["\uFFFD\uFFFDx"]);
+    expect(extractHtmlUrls(`<img src="&bsol;&bsol;evil.example/a.png">`).resources).toEqual(["\\\\evil.example/a.png"]);
+    expect(isExternalUrl(extractHtmlUrls(`<img src="&bsol;&bsolevil.example/a.png">`).resources[0]!)).toBe(true);
   });
 
   test("a meta refresh is a redirect", () => {

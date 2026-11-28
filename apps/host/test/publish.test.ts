@@ -60,6 +60,16 @@ describe("publishSite", () => {
     expect(await sys.readlink(PATHS.currentLink)).toBe("releases/20261128T101500Z-011");
   });
 
+  test("a clock that went backwards still gives an id that sorts after the newest release", async () => {
+    const sys = src();
+    await publishSite(sys, "/home/me/site", { now: T0 + 10_000 }); // 20261128T101510Z
+    const r = await publishSite(sys, "/home/me/site", { now: T0 });
+    expect(r.id).toBe("20261128T101510Z-001");
+    for (let i = 1; i <= 3; i++) await publishSite(sys, "/home/me/site", { now: T0 + i });
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual(["20261128T101510Z-002", "20261128T101510Z-003", "20261128T101510Z-004"]);
+    expect(await sys.readlink(PATHS.currentLink)).toBe("releases/20261128T101510Z-004");
+  });
+
   test("refuses a symlink whose target uses .. or starts with /, and changes nothing", async () => {
     const sys = src().seedLink("/home/me/site/secret", "../../../etc/shadow");
     const before = sys.paths();
