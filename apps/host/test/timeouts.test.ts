@@ -1,0 +1,72 @@
+import { describe, expect, test } from "bun:test";
+import { PATHS } from "../src/paths";
+import { checkAnonVersion } from "../src/system/detect";
+import { applyAnonrc } from "../src/system/anonrc";
+import { installNginxSite, removeNginxSite } from "../src/system/nginx";
+import { installWatchdog, isActive, removeWatchdog, restartUnit, watchdogServiceUnit } from "../src/system/systemd";
+import { TIMEOUTS, WATCHDOG_WORST_CASE_MS } from "../src/system/timeouts";
+import { FakeSys } from "./helpers/fake-sys";
+
+const timeoutOf = (sys: FakeSys, command: string) => sys.calls.find((c) => [c.cmd, ...c.args].join(" ") === command)?.opts?.timeoutMs;
+
+describe("explicit short timeouts", () => {
+  test("the values", () => {
+    expect(TIMEOUTS).toMatchObject({
+      anonVersion: 15_000,
+      verifyConfig: 60_000,
+      nginxTest: 30_000,
+      systemctlQuery: 15_000,
+      systemctlChange: 60_000,
+      nginxReload: 90_000,
+      restartUnit: 120_000,
+    });
+  });
+
+  test("anon --version", async () => {
+    const sys = new FakeSys().onExec(() => ({ code: 0, stdout: "Anon version 0.4.10.2-live.\n", stderr: "" }));
+    await checkAnonVersion(sys);
+    expect(timeoutOf(sys, `${PATHS.anonBin} --version`)).toBe(15_000);
+  });
+
+  test("--verify-config", async () => {
+    const sys = new FakeSys();
+    await applyAnonrc(sys, 8091);
+    const verify = sys.calls.filter((c) => c.args.includes("--verify-config"));
+    expect(verify.length).toBeGreaterThan(0);
+    for (const c of verify) expect(c.opts?.timeoutMs).toBe(60_000);
+  });
+
+  test("nginx -t, enable and reload-or-restart", async () => {
+    const sys = new FakeSys();
+    await installNginxSite(sys, 8091, { disableDefault: false });
+    expect(timeoutOf(sys, "nginx -t")).toBe(30_000);
+    expect(timeoutOf(sys, "systemctl enable nginx")).toBe(60_000);
+    expect(timeoutOf(sys, "systemctl reload-or-restart nginx")).toBe(90_000);
+    const sys2 = new FakeSys();
+    await removeNginxSite(sys2, { restoreDefault: false });
+    expect(timeoutOf(sys2, "nginx -t")).toBe(30_000);
+    expect(timeoutOf(sys2, "systemctl reload-or-restart nginx")).toBe(90_000);
+  });
+
+  test("systemctl in the watchdog helpers", async () => {
+    const sys = new FakeSys();
+    await installWatchdog(sys);
+    await removeWatchdog(sys);
+    await isActive(sys, "nginx");
+    await restartUnit(sys, "anon@default");
+    await restartUnit(sys, "nginx", 90_000);
+    expect(timeoutOf(sys, "systemctl daemon-reload")).toBe(60_000);
+    expect(timeoutOf(sys, "systemctl enable --now anyone-host-watchdog.timer")).toBe(60_000);
+    expect(timeoutOf(sys, "systemctl disable --now anyone-host-watchdog.timer")).toBe(60_000);
+    expect(timeoutOf(sys, "systemctl is-active nginx")).toBe(15_000);
+    expect(timeoutOf(sys, "systemctl restart anon@default")).toBe(120_000);
+    expect(timeoutOf(sys, "systemctl restart nginx")).toBe(90_000);
+  });
+
+  test("the watchdog unit's TimeoutStartSec covers the worst case with room to spare", () => {
+    const m = /^TimeoutStartSec=(\d+)min$/m.exec(watchdogServiceUnit());
+    expect(m).not.toBeNull();
+    expect(Number(m![1]) * 60_000).toBeGreaterThan(WATCHDOG_WORST_CASE_MS);
+    expect(WATCHDOG_WORST_CASE_MS).toBe(760_000);
+  });
+});

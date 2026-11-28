@@ -1,5 +1,6 @@
 import { PATHS } from "../paths";
 import { readTextIfExists, type Sys } from "../sys";
+import { TIMEOUTS } from "./timeouts";
 
 /**
  * Codenames whose anon-live-<codename> dist carries anon 0.4.10.2 (checked 2026-11-28 at
@@ -80,7 +81,7 @@ export function compareVersions(a: Version4, b: Version4): number {
 
 /** Returns the installed version as "a.b.c.d", or throws DetectError. */
 export async function checkAnonVersion(sys: Sys): Promise<string> {
-  const r = await sys.exec(PATHS.anonBin, ["--version"]);
+  const r = await sys.exec(PATHS.anonBin, ["--version"], { timeoutMs: TIMEOUTS.anonVersion });
   if (r.timedOut) throw new DetectError(`${PATHS.anonBin} --version timed out, so the anon version could not be checked.`);
   if (r.code !== 0) throw new DetectError(`anon is not installed (${PATHS.anonBin} --version failed with exit ${r.code}).`);
   const v = parseAnonVersion(r.stdout);

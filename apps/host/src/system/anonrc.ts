@@ -1,5 +1,6 @@
 import { PATHS } from "../paths";
 import { ExecError, readTextIfExists, run, type Sys, writeFileAtomic } from "../sys";
+import { TIMEOUTS } from "./timeouts";
 
 export const BLOCK_BEGIN = "# BEGIN anyone-host";
 export const BLOCK_END = "# END anyone-host";
@@ -81,7 +82,7 @@ export function findRelaySettings(text: string): string[] {
 }
 
 async function verify(sys: Sys): Promise<void> {
-  await run(sys, PATHS.anonBin, VERIFY_ARGS);
+  await run(sys, PATHS.anonBin, VERIFY_ARGS, { timeoutMs: TIMEOUTS.verifyConfig });
 }
 
 export interface AnonrcChange {

@@ -1,5 +1,6 @@
 import { PATHS } from "../paths";
 import { ExecError, readTextIfExists, run, type Sys, writeFileAtomic } from "../sys";
+import { TIMEOUTS } from "./timeouts";
 
 export const DEFAULT_PORT = 8091;
 const PORT_SCAN = 100;
@@ -63,11 +64,11 @@ export interface NginxUndo {
 
 async function testAndReload(sys: Sys): Promise<void> {
   try {
-    await run(sys, "nginx", ["-t"]);
+    await run(sys, "nginx", ["-t"], { timeoutMs: TIMEOUTS.nginxTest });
   } catch (e) {
     throw new NginxError(`nginx rejected the config: ${e instanceof ExecError ? e.message : String(e)}`);
   }
-  await run(sys, "systemctl", ["reload-or-restart", "nginx"]);
+  await run(sys, "systemctl", ["reload-or-restart", "nginx"], { timeoutMs: TIMEOUTS.nginxReload });
 }
 
 export async function installNginxSite(sys: Sys, port: number, opts: { disableDefault: boolean }): Promise<NginxUndo> {
@@ -91,12 +92,12 @@ export async function installNginxSite(sys: Sys, port: number, opts: { disableDe
     await sys.mkdir(PATHS.webRoot, 0o755);
     await sys.mkdir(PATHS.releasesDir, 0o755);
     try {
-      await run(sys, "nginx", ["-t"]);
+      await run(sys, "nginx", ["-t"], { timeoutMs: TIMEOUTS.nginxTest });
     } catch (e) {
       throw new NginxError(`nginx rejected the config: ${e instanceof ExecError ? e.message : String(e)}`);
     }
-    await run(sys, "systemctl", ["enable", "nginx"]);
-    await run(sys, "systemctl", ["reload-or-restart", "nginx"]);
+    await run(sys, "systemctl", ["enable", "nginx"], { timeoutMs: TIMEOUTS.systemctlChange });
+    await run(sys, "systemctl", ["reload-or-restart", "nginx"], { timeoutMs: TIMEOUTS.nginxReload });
     return undo;
   } catch (e) {
     await undoFiles(sys, undo).catch(() => {}); // keep the original error

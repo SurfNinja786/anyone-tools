@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { PATHS, RUN_DIR } from "../paths";
 import { ExecError, run, type Sys, writeFileAtomic } from "../sys";
+import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN } from "./timeouts";
 
 /** The real anon daemon. Plain anon.service is a oneshot wrapper that always reports active. */
 export const ANON_UNIT = "anon@default";
@@ -16,8 +17,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=${PATHS.binary} watchdog
-# Worst case: two 60 s checks, the hosts list, restarts, a 2 min wait, two more checks.
-TimeoutStartSec=9min
+# Worst case about 12 min 40 s (the sum is in timeouts.ts): two 60 s checks, the hosts list,
+# restarts (120 s + 90 s), a 2 min wait, two more checks, an alert with one retry.
+TimeoutStartSec=${WATCHDOG_TIMEOUT_START_MIN}min
 
 # Runs as root because it restarts anon@default and nginx. Everything else is locked down:
 # the file system is read-only except the state folder and the lock folder ${RUN_DIR}.
@@ -60,17 +62,17 @@ export async function installWatchdog(sys: Sys): Promise<void> {
   await sys.mkdir("/etc/systemd/system", 0o755);
   await writeFileAtomic(sys, PATHS.watchdogService, watchdogServiceUnit(), 0o644);
   await writeFileAtomic(sys, PATHS.watchdogTimer, watchdogTimerUnit(), 0o644);
-  await run(sys, "systemctl", ["daemon-reload"]);
-  await run(sys, "systemctl", ["enable", "--now", WATCHDOG_TIMER]);
+  await run(sys, "systemctl", ["daemon-reload"], { timeoutMs: TIMEOUTS.systemctlChange });
+  await run(sys, "systemctl", ["enable", "--now", WATCHDOG_TIMER], { timeoutMs: TIMEOUTS.systemctlChange });
 }
 
 export async function removeWatchdog(sys: Sys): Promise<void> {
   const args = ["disable", "--now", WATCHDOG_TIMER];
-  const r = await sys.exec("systemctl", args); // a non-zero exit is fine: it is already gone
-  if (r.timedOut) throw new ExecError(["systemctl", ...args].join(" "), r.code, r.stderr || r.stdout, true);
+  const r = await sys.exec("systemctl", args, { timeoutMs: TIMEOUTS.systemctlChange }); // non-zero is fine: already gone
+  if (r.timedOut) throw new ExecError(["systemctl", ...args].join(" "), r.code, r.stderr || r.stdout, true, TIMEOUTS.systemctlChange);
   await sys.rm(PATHS.watchdogTimer);
   await sys.rm(PATHS.watchdogService);
-  await run(sys, "systemctl", ["daemon-reload"]);
+  await run(sys, "systemctl", ["daemon-reload"], { timeoutMs: TIMEOUTS.systemctlChange });
 }
 
 /**
@@ -78,11 +80,12 @@ export async function removeWatchdog(sys: Sys): Promise<void> {
  * "unknown" when systemctl printed nothing or timed out.
  */
 export async function isActive(sys: Sys, unit: string): Promise<string> {
-  const r = await sys.exec("systemctl", ["is-active", unit]);
+  const r = await sys.exec("systemctl", ["is-active", unit], { timeoutMs: TIMEOUTS.systemctlQuery });
   if (r.timedOut) return "unknown";
   return r.stdout.trim().split("\n")[0] || "unknown";
 }
 
-export async function restartUnit(sys: Sys, unit: string): Promise<void> {
-  await run(sys, "systemctl", ["restart", unit]);
+/** `timeoutMs`: 120 s by default; pass TIMEOUTS.nginxReload for nginx. */
+export async function restartUnit(sys: Sys, unit: string, timeoutMs: number = TIMEOUTS.restartUnit): Promise<void> {
+  await run(sys, "systemctl", ["restart", unit], { timeoutMs });
 }
