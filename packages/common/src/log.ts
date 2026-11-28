@@ -1,4 +1,4 @@
-import type { LogLevel } from "./round";
+export type LogLevel = "info" | "warn" | "error";
 
 export const MAX_LOG_CHARS = 2000;
 

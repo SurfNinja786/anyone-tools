@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { loadConfig, longRoundWarning, msUntilNextMark, type StatusConfig } from "./config";
 import { StatusDb } from "./db";
-import { formatLogLine, installCrashHandlers } from "./log";
+import { formatLogLine, installCrashHandlers } from "@anyone-tools/common";
 import { sweepTempFiles, writeAtomic } from "./render";
 import { runRound, type LogLevel } from "./round";
 import { buildDeps } from "./wire";

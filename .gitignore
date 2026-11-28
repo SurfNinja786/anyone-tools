@@ -4,3 +4,6 @@ tmp/
 *.db-wal
 *.db-shm
 *.env
+dist/
+# Release signing keys never belong in the repository.
+*.key

@@ -19,6 +19,62 @@ export interface HttpResult {
   ms: number;
 }
 
+export interface HttpRequestOptions extends HttpGetOptions {
+  /** Default GET. */
+  method?: "GET" | "POST";
+  /** UTF-8 request body, POST only, at most MAX_REQUEST_BODY_BYTES bytes. */
+  body?: string;
+  /**
+   * Extra request headers (at most 16, each name once, ignoring case). Names are letters, digits and hyphens; values are printable
+   * ASCII up to 512 chars. Host, Content-Length, Transfer-Encoding, Connection, User-Agent and
+   * Accept are set by httpRequest and cannot be overridden.
+   */
+  headers?: Record<string, string>;
+  /** User-Agent value (printable ASCII, 1-512 chars). Default "anyone-tools". */
+  userAgent?: string;
+}
+
+/** Cap on a request body: alerts are a sentence, not an upload. */
+export const MAX_REQUEST_BODY_BYTES = 8192;
+const MAX_EXTRA_HEADERS = 16;
+const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
+const HEADER_VALUE = /^[\x20-\x7e]{0,512}$/;
+const RESERVED_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection", "user-agent", "accept"]);
+
+/** Validates method, body and headers and builds the request bytes. Throws before any dial. */
+function buildRequest(host: string, path: string, opts: HttpRequestOptions): string {
+  const method = opts.method ?? "GET";
+  if (method !== "GET" && method !== "POST") throw new Error(`unsupported method: ${JSON.stringify(String(method).slice(0, 20))}`);
+  if (method === "GET" && opts.body !== undefined) throw new Error("a GET request cannot have a body");
+  const body = opts.body ?? "";
+  const bodyBytes = Buffer.byteLength(body, "utf8");
+  if (bodyBytes > MAX_REQUEST_BODY_BYTES) throw new Error(`request body too large: ${bodyBytes} bytes`);
+  const userAgent = opts.userAgent ?? "anyone-tools";
+  if (userAgent.length === 0 || !HEADER_VALUE.test(userAgent)) throw new Error("invalid user agent");
+  const extra = Object.entries(opts.headers ?? {});
+  if (extra.length > MAX_EXTRA_HEADERS) throw new Error("too many request headers");
+  let headerLines = "";
+  let hasContentType = false;
+  const seen = new Set<string>();
+  for (const [name, value] of extra) {
+    if (!HEADER_NAME.test(name)) throw new Error(`invalid header name: ${JSON.stringify(name.slice(0, 80))}`);
+    if (RESERVED_HEADERS.has(name.toLowerCase())) throw new Error(`header cannot be overridden: ${name}`);
+    if (seen.has(name.toLowerCase())) throw new Error(`header given twice: ${name}`);
+    seen.add(name.toLowerCase());
+    if (!HEADER_VALUE.test(value)) throw new Error(`invalid value for header ${name}`);
+    if (name.toLowerCase() === "content-type") hasContentType = true;
+    headerLines += `${name}: ${value}\r\n`;
+  }
+  if (method === "POST") {
+    if (!hasContentType) headerLines += "Content-Type: text/plain; charset=utf-8\r\n";
+    headerLines += `Content-Length: ${bodyBytes}\r\n`;
+  }
+  return (
+    `${method} ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: ${userAgent}\r\nAccept: */*\r\n` +
+    `${headerLines}Connection: close\r\n\r\n${body}`
+  );
+}
+
 export function socksDial(proxy: { host: string; port: number } = { host: "127.0.0.1", port: 9050 }): Dial {
   return async (host, port, timeoutMs) => {
     const { socket } = await SocksClient.createConnection({
@@ -112,11 +168,22 @@ function dialWithin(p: Promise<Socket>, ms: number, host: string): Promise<Diale
   });
 }
 
-export async function httpGet(dial: Dial, host: string, path: string, opts: HttpGetOptions): Promise<HttpResult> {
+/** GET with the same limits as httpRequest. Kept for existing callers. */
+export function httpGet(dial: Dial, host: string, path: string, opts: HttpGetOptions): Promise<HttpResult> {
+  return httpRequest(dial, host, path, { ...opts, method: "GET" });
+}
+
+/**
+ * One HTTP/1.1 request on port 80 over `dial` (normally SOCKS to a .anyone host). Every response
+ * limit is shared with httpGet: header cap, body cap, strict chunk parsing, Content-Length checks,
+ * a single deadline that covers the dial, and guards for sockets that fail before handlers attach.
+ */
+export async function httpRequest(dial: Dial, host: string, path: string, opts: HttpRequestOptions): Promise<HttpResult> {
   if (!HOST.test(host)) throw new Error(`invalid host: ${JSON.stringify(host.slice(0, 300))}`);
   if (!path.startsWith("/") || PATH_FORBIDDEN.test(path)) {
     throw new Error(`invalid path: ${JSON.stringify(path.slice(0, 300))}`);
   }
+  const request = buildRequest(host, path, opts);
   const maxHeaderBytes = opts.maxHeaderBytes ?? 16_384;
   const maxBodyBytes = opts.maxBodyBytes ?? 1_048_576;
   const started = performance.now();
@@ -235,8 +302,6 @@ export async function httpGet(dial: Dial, host: string, path: string, opts: Http
     if (dialed.early) return finish(dialed.early);
     if (dialed.closed || socket.destroyed) return fail("connection closed before status line");
 
-    socket.write(
-      `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\nConnection: close\r\n\r\n`,
-    );
+    socket.write(request);
   });
 }

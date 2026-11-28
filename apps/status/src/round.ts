@@ -1,10 +1,11 @@
+import type { LogLevel } from "@anyone-tools/common";
 import { HostsListError, TAMPER_CODES, type FetchedHostsList, type HostEntry } from "@anyone-tools/hosts-list";
 import { checkSites, type Probe } from "./checker";
 import type { CheckRow, StatusDb } from "./db";
 import { renderHtml, renderJson, type CheckerState, type PageModel } from "./render";
 import { computeStats, DAY_MS } from "./stats";
 
-export type LogLevel = "info" | "warn" | "error";
+export type { LogLevel };
 
 export interface RoundDeps {
   db: StatusDb;
