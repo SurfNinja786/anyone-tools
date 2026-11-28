@@ -1,0 +1,105 @@
+import { formatLogLine, sanitizeLogLine, type LogLevel } from "@anyone-tools/common";
+import { createInterface, type Interface } from "node:readline";
+import type { Net } from "./net";
+import type { Sys } from "./sys";
+import type { AnyoneNet } from "./wire";
+
+/** Terminal I/O. Every line written is sanitised, so untrusted text cannot drive the terminal. */
+export interface CliIO {
+  out(text: string): void;
+  err(text: string): void;
+  /** One line from the terminal, or null at end of input. Only called when `interactive`. */
+  prompt(question: string): Promise<string | null>;
+  /** stdin and stdout are a terminal. When false, nothing may prompt. */
+  interactive: boolean;
+}
+
+/** Everything a command needs. main.ts builds the real one; tests use makeCtx(). */
+export interface Ctx {
+  sys: Sys;
+  net: Net;
+  anyone: AnyoneNet;
+  io: CliIO;
+  log: (level: LogLevel, msg: string) => void;
+  uid: number;
+  /** SUDO_UID when run through sudo (trusted, with root, to own a site folder), else null. */
+  sudoUid: number | null;
+  /** process.arch: "x64" or "arm64" on supported machines. */
+  arch: string;
+  cwd: string;
+  sleep: (ms: number) => Promise<void>;
+  /** A clock that never steps back (performance.now() in main.ts), for elapsed-time loops. */
+  monotonicNow: () => number;
+  /** Crypto-strength random bytes. */
+  random: (n: number) => Uint8Array;
+}
+
+export class RootError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RootError";
+  }
+}
+
+export function requireRoot(ctx: Ctx): void {
+  if (ctx.uid !== 0) throw new RootError("this command needs root. Run it with sudo, for example: sudo anyone-host status");
+}
+
+/** Escapes control characters on every line (keeps the line breaks themselves). */
+export function cleanLines(text: string): string {
+  return text.split("\n").map(sanitizeLogLine).join("\n");
+}
+
+/**
+ * A log function writing formatLogLine lines. Under systemd (JOURNAL_STREAM is set) each line
+ * starts with a journald priority marker, so `journalctl -p warning` works.
+ */
+export function makeLogger(
+  write: (line: string) => void,
+  env: Record<string, string | undefined>,
+  now: () => Date = () => new Date(),
+): (level: LogLevel, msg: string) => void {
+  const journald = Boolean(env.JOURNAL_STREAM);
+  return (level, msg) => write(formatLogLine(level, msg, { journald, at: now() }));
+}
+
+const MAX_ANSWER_CHARS = 1000;
+
+/**
+ * The real terminal. The streams are injectable for tests; by default stdin, stdout and stderr,
+ * interactive when stdin and stdout are both TTYs. No signal handler is installed here: Ctrl-C
+ * ends the process (withLock removes any held lock first).
+ */
+export function terminalIO(
+  opts: { input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream; errOutput?: NodeJS.WritableStream; interactive?: boolean } = {},
+): CliIO & { close(): void } {
+  const input = opts.input ?? process.stdin;
+  const output = opts.output ?? process.stdout;
+  const errOutput = opts.errOutput ?? process.stderr;
+  let rl: Interface | null = null;
+  const reader = () => (rl ??= createInterface({ input, output, terminal: false }));
+  return {
+    interactive: opts.interactive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    out: (text) => void output.write(`${cleanLines(text)}\n`),
+    err: (text) => void errOutput.write(`${cleanLines(text)}\n`),
+    prompt: (question) =>
+      new Promise((resolve) => {
+        const r = reader();
+        let settled = false;
+        const onClose = () => {
+          if (!settled) {
+            settled = true;
+            resolve(null);
+          }
+        };
+        r.once("close", onClose);
+        r.question(cleanLines(question), (answer) => {
+          if (settled) return;
+          settled = true;
+          r.off("close", onClose);
+          resolve(answer.slice(0, MAX_ANSWER_CHARS));
+        });
+      }),
+    close: () => rl?.close(),
+  };
+}
