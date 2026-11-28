@@ -42,6 +42,25 @@ const direct: Dial = () =>
     s.once("error", reject);
   });
 
+/**
+ * A fake socket that runs `onFirstErrorListener` the moment the first "error" listener is attached
+ * (the dial guard), so the event lands deterministically before httpGet attaches its own handlers.
+ */
+function fakeSocket(onFirstErrorListener: (sock: net.Socket) => void): net.Socket {
+  const sock = new Duplex({ read() {}, write: (_c, _e, cb) => cb() }) as unknown as net.Socket;
+  const on = sock.on.bind(sock);
+  let fired = false;
+  sock.on = ((event: string, listener: (...args: unknown[]) => void) => {
+    on(event, listener);
+    if (event === "error" && !fired) {
+      fired = true;
+      onFirstErrorListener(sock);
+    }
+    return sock;
+  }) as typeof sock.on;
+  return sock;
+}
+
 describe("httpGet", () => {
   test("reads status and body", async () => {
     const r = await httpGet(direct, "x.anyone", "/text", { timeoutMs: 2000, readBody: true });
@@ -71,16 +90,28 @@ describe("httpGet", () => {
     ).rejects.toThrow(/too large/);
   });
 
-  test("an error emitted before httpGet attaches its handler rejects, not crashes", async () => {
-    const early: Dial = async () => {
-      const sock = new Duplex({ read() {}, write: (_c, _e, cb) => cb() }) as unknown as net.Socket;
-      // Land in the microtask window after the dial resolves but before httpGet resumes.
-      void Promise.resolve()
-        .then(() => {})
-        .then(() => sock.emit("error", new Error("early boom")));
-      return sock;
-    };
+  test("an error emitted before httpGet attaches its handler rejects fast, not crashes", async () => {
+    const early: Dial = async () =>
+      fakeSocket((sock) => queueMicrotask(() => sock.emit("error", new Error("early boom"))));
+    const t0 = performance.now();
     await expect(httpGet(early, "x.anyone", "/", { timeoutMs: 2000, readBody: false })).rejects.toThrow(/early boom/);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+
+  test("a socket that closes before httpGet attaches its handlers rejects fast", async () => {
+    const closing: Dial = async () =>
+      fakeSocket((sock) =>
+        queueMicrotask(() => {
+          sock.push(null);
+          sock.emit("end");
+          sock.emit("close");
+        }),
+      );
+    const t0 = performance.now();
+    await expect(httpGet(closing, "x.anyone", "/", { timeoutMs: 2000, readBody: false })).rejects.toThrow(
+      /connection closed before status line/,
+    );
+    expect(performance.now() - t0).toBeLessThan(500);
   });
 
   test("dial failure rejects", async () => {

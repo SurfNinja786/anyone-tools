@@ -65,7 +65,9 @@ interface Dialed {
   socket: Socket;
   /** An error emitted before the caller attached its own handler, if any. */
   early: Error | null;
-  /** Removes the temporary guard listener. Call after attaching the real error handler. */
+  /** True if the socket closed before the caller attached its own close handler. */
+  closed: boolean;
+  /** Removes the temporary guard listeners. Call after attaching the real handlers. */
   release: () => void;
 }
 
@@ -84,12 +86,20 @@ function dialWithin(p: Promise<Socket>, ms: number, host: string): Promise<Diale
           const dialed: Dialed = {
             socket,
             early: null,
-            release: () => socket.off("error", guard),
+            closed: false,
+            release: () => {
+              socket.off("error", guard);
+              socket.off("close", closeGuard);
+            },
           };
           const guard = (e: Error) => {
             dialed.early = e;
           };
+          const closeGuard = () => {
+            dialed.closed = true;
+          };
           socket.on("error", guard);
+          socket.on("close", closeGuard);
           resolve(dialed);
         }
       },
@@ -223,6 +233,7 @@ export async function httpGet(dial: Dial, host: string, path: string, opts: Http
     socket.on("error", (e) => finish(e));
     dialed.release();
     if (dialed.early) return finish(dialed.early);
+    if (dialed.closed) return fail("connection closed before status line");
 
     socket.write(
       `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\nConnection: close\r\n\r\n`,
