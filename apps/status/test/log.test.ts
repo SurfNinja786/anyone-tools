@@ -11,6 +11,18 @@ describe("sanitizeLogLine", () => {
     expect(sanitizeLogLine("tab\there ünïcode")).toBe("tab\there ünïcode");
   });
 
+  test("escapes the C1 control range \\x80-\\x9f", () => {
+    expect(sanitizeLogLine("a\x80b")).toBe("a\\x80b");
+    expect(sanitizeLogLine("a\x9bb")).toBe("a\\x9bb"); // CSI
+    expect(sanitizeLogLine("a\x9fb")).toBe("a\\x9fb");
+    expect(sanitizeLogLine("\xa0\xe9")).toBe("\xa0\xe9"); // NBSP and é are kept
+  });
+
+  test("escapes U+2028 and U+2029 line/paragraph separators", () => {
+    expect(sanitizeLogLine("a\u2028b")).toBe("a\\u2028b");
+    expect(sanitizeLogLine("a\u2029b")).toBe("a\\u2029b");
+  });
+
   test("caps each message at 2000 chars", () => {
     expect(MAX_LOG_CHARS).toBe(2000);
     expect(sanitizeLogLine("x".repeat(5000)).length).toBe(2000);
