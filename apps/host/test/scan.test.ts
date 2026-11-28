@@ -83,72 +83,71 @@ describe("extractHtmlUrls", () => {
     expect(extractHtmlUrls(`<meta name="refresh" content="0;url=https://z.example">`).redirects).toEqual([]);
   });
 
-  test("an unterminated quote ends the scan, as it ends the page in a browser", () => {
-    expect(extractHtmlUrls(`<img src="https://a.example/1.png"><p title="oops <img src=https://b.example/2.png>`).resources).toEqual([
-      "https://a.example/1.png",
-    ]);
-  });
-
   const EVIL = `<img src="https://evil.example/a.png">`;
-  test("an unterminated quote inside a comment or a raw-text element does not hide later tags", () => {
-    for (const hider of [
-      `<!-- <a title=" -->`,
-      `<script>var s = '<b title="';</script>`,
-      `<textarea><a title="</textarea>`,
-      `<STYLE>/* <a title=" */</sTyLe>`,
-      `<title>x <a title="</title >`,
-      `<xmp><a title="</xmp><iframe><a title="</iframe><noembed><a "</noembed><noframes><a "</noframes>`,
-    ]) {
-      expect({ hider, found: extractHtmlUrls(`${hider}${EVIL}`).resources }).toEqual({ hider, found: ["https://evil.example/a.png"] });
-    }
-  });
+  const evil = (html: string) => extractHtmlUrls(html).resources.includes("https://evil.example/a.png");
 
-  test("inside <svg> and <math>, style, title, script and textarea are markup, not raw text", () => {
+  test("the URL is found whichever way a browser reads the context (html, markup and quote-blind passes)", () => {
     for (const html of [
       `<svg><style>${EVIL}</style></svg>`,
+      `<svg><p><style>${EVIL}</style>`,
+      `<math><mi><style>${EVIL}</style>`,
       `<svg><title>${EVIL}</title></svg>`,
-      `<math><style>${EVIL}</style></math>`,
-      `<SVG viewBox="0 0 1 1"><g><script>${EVIL}</script></g></SVG>`,
-      `<svg><svg></svg><textarea>${EVIL}</textarea></svg>`, // nested: still foreign after the inner </svg>
-      `<svg a=b/><style>${EVIL}</style>`, // "b/" is the value: not self-closing
-      `<svg><style>${EVIL}`, // never closed: keep scanning
+      `<svg><foreignObject><textarea>${EVIL}</textarea></foreignObject></svg>`,
+      `<script>var s='<b title="';</script>${EVIL}`,
+      `<!-- <a title=" -->${EVIL}`,
+      `<textarea><a title="</textarea>${EVIL}`,
+      `<STYLE>/* <a title=" */</sTyLe>${EVIL}`,
+      `<title>x <a title="</title >${EVIL}`,
+      `<xmp><a title="</xmp><iframe><a title="</iframe><noembed><a "</noembed><noframes><a "</noframes>${EVIL}`,
+      `<!x <a title=" >${EVIL}`, // a bogus comment holds no tags for a browser
+      `<?php <a title=" ?>${EVIL}`,
+      `<svg><![CDATA[ > <a title=" ]]>${EVIL}</svg>`, // CDATA in foreign content
+      `<p title="oops ${EVIL}`, // unterminated quote: resume, never stop
+      `<p title="x" ${EVIL}`, // end of file inside a tag
     ]) {
-      expect({ html, found: extractHtmlUrls(html).resources }).toEqual({ html, found: ["https://evil.example/a.png"] });
+      expect({ html, found: evil(html) }).toEqual({ html, found: true });
     }
   });
 
-  test("a self-closing <svg/>, or a stray </svg>, leaves normal raw-text skipping on", () => {
-    expect(extractHtmlUrls(`<svg/><style><a title="</style>${EVIL}`).resources).toEqual(["https://evil.example/a.png"]);
-    expect(extractHtmlUrls(`<svg/><style>${EVIL}</style>`).resources).toEqual([]);
-    expect(extractHtmlUrls(`</svg></math><style>${EVIL}</style>`).resources).toEqual([]);
-    expect(extractHtmlUrls(`<svg></svg ><title>${EVIL}</title>`).resources).toEqual([]);
+  test("an unterminated quote does not end the scan: later tags are still read", () => {
+    const html = `<img src="https://a.example/1.png"><p title="oops"><b title='x><img src=https://b.example/2.png><img src="https://c.example/3.png">`;
+    expect(extractHtmlUrls(html).resources).toEqual(["https://a.example/1.png", "https://b.example/2.png", "https://c.example/3.png"]);
   });
 
-  test("comments are still skipped inside foreign content", () => {
-    expect(extractHtmlUrls(`<svg><!-- <a title=" -->${EVIL}</svg>`).resources).toEqual(["https://evil.example/a.png"]);
-    expect(extractHtmlUrls(`<svg><!-- ${EVIL} --></svg>`).resources).toEqual([]);
+  test("the passes are merged and deduplicated by attribute and value", () => {
+    expect(extractHtmlUrls(`<img src="a.png"><img src="a.png"><script>'${EVIL}'</script><img srcset="a.png 1x">`)).toEqual({
+      resources: ["a.png", "a.png", "https://evil.example/a.png"], // src and srcset are different attributes
+      links: [],
+      redirects: [],
+    });
+    expect(extractHtmlUrls(`<img src="x.png" poster="x.png">`).resources).toEqual(["x.png", "x.png"]);
   });
 
-  test("tags inside comments and raw-text elements are not tags; the raw-text start tag itself is", () => {
+  test("tags in a raw-text element are reported too (they may be markup in foreign content); comments are skipped", () => {
     expect(extractHtmlUrls(`<!-- ${EVIL} -->`).resources).toEqual([]);
     expect(extractHtmlUrls(`<script src="https://cdn.example/s.js">document.write('${EVIL}')</script>`).resources).toEqual([
       "https://cdn.example/s.js",
+      "https://evil.example/a.png",
     ]);
   });
 
   test("comments end at -->, --!> or an abrupt <!--> / <!--->, as in browsers", () => {
-    expect(extractHtmlUrls(`<!-->${EVIL}-->`).resources).toEqual(["https://evil.example/a.png"]);
-    expect(extractHtmlUrls(`<!--->${EVIL}-->`).resources).toEqual(["https://evil.example/a.png"]);
-    expect(extractHtmlUrls(`<!-- x --!>${EVIL}-->`).resources).toEqual(["https://evil.example/a.png"]);
-    expect(extractHtmlUrls(`<!-- never closed ${EVIL}`).resources).toEqual([]);
+    expect(evil(`<!-->${EVIL}-->`)).toBe(true);
+    expect(evil(`<!--->${EVIL}-->`)).toBe(true);
+    expect(evil(`<!-- x --!>${EVIL}-->`)).toBe(true);
+    expect(evil(`<!-- never closed ${EVIL}`)).toBe(false);
   });
 
-  test("an unclosed raw-text element runs to the end of the file, quickly", () => {
+  test("5 MB of adversarial input stays linear in every pass", () => {
     const started = performance.now();
-    expect(extractHtmlUrls(`<script>${"<a title=\"x\" ".repeat(400_000)}${EVIL}`).resources).toEqual([]);
-    expect(extractHtmlUrls(`${"<!--".repeat(1_000_000)}`).resources).toEqual([]);
-    expect(extractHtmlUrls(`${"<!---->".repeat(500_000)}${EVIL}`).resources).toEqual(["https://evil.example/a.png"]);
-    expect(extractHtmlUrls(`${"<script></script>".repeat(250_000)}${EVIL}`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(evil(`<script>${'<a title="x" '.repeat(400_000)}${EVIL}`)).toBe(true);
+    expect(evil(`${"<!--".repeat(1_000_000)}`)).toBe(false);
+    expect(evil(`${"<!---->".repeat(500_000)}${EVIL}`)).toBe(true);
+    expect(evil(`${"<script></script>".repeat(250_000)}${EVIL}`)).toBe(true);
+    expect(evil(`${'<a x=">"'.repeat(600_000)}"${EVIL}`)).toBe(true); // a far unterminated quote after many closed ones
+    expect(evil(`${"<a b".repeat(1_200_000)}${EVIL}`)).toBe(true); // no ">" until the very end
+    expect(evil(`${"<!x ".repeat(1_200_000)}>${EVIL}`)).toBe(true);
+    expect(evil(`${"<![CDATA[".repeat(500_000)}${EVIL}`)).toBe(true);
     expect(performance.now() - started).toBeLessThan(2000);
   });
 

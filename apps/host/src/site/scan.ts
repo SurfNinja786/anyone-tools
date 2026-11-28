@@ -130,7 +130,7 @@ interface HtmlTag {
 const isSpace = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
 const isLetter = (c: string | undefined) => c !== undefined && /[a-zA-Z]/.test(c);
 
-/** Elements whose content is text, not markup: a browser finds no tags inside them until their end tag. */
+/** Elements whose content is text, not markup, in an HTML document (but markup inside svg or math). */
 const RAW_TEXT = new Set(["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
 
 /**
@@ -147,32 +147,36 @@ function forwardFinder(html: string, needle: string): (from: number) => number {
 }
 
 /**
- * Start tags and their attributes, read the way a browser's tokenizer does, in one linear pass:
- * a ">" inside a quoted value does not end the tag, "/" separates attributes, and an unterminated
- * quoted value runs to the end of the file (a browser drops that tag and renders nothing after it).
- * Comments (to "-->", "--!>", or an abrupt "<!-->" / "<!--->") and the content of raw-text
- * elements (RAW_TEXT, up to their end tag) are skipped, as a browser skips them, so a stray quote
- * in there hides nothing. An unclosed comment or raw-text element runs to the end of the file.
- * Inside <svg> or <math> (foreign content) a browser parses style, script, title and textarea as
- * markup, so raw text is skipped only outside them. The depth only fails closed: an unclosed <svg>
- * keeps everything after it scanned, and a stray end tag never takes the depth below 0.
- * Hand-written rather than a regex: a quote-aware regex backtracks on input such as many '<a"x"'
- * and, past a few MB, JavaScriptCore silently returns no match, hiding later tags.
+ * How htmlTags reads a page. Browsers read the same bytes differently by context (raw text, foreign
+ * content and its integration points, CDATA, bogus comments), and modelling the tree builder is a
+ * differential waiting to happen, so extractHtmlUrls runs every mode and takes the union:
+ * - "html": comments skipped; raw-text element content skipped up to its end tag, as in an HTML body.
+ * - "markup": comments skipped; raw-text content read as markup, as inside svg or math.
+ * - "quote-blind": like "markup", but quotes are ordinary characters, so a tag always ends at the
+ *   next ">" and no quote (in a bogus comment, CDATA, a script string, ...) can hide a later tag.
+ *   Surrounding quotes are stripped from values.
  */
-export function* htmlTags(html: string): Generator<HtmlTag> {
+export type TagMode = "html" | "markup" | "quote-blind";
+export const TAG_MODES: readonly TagMode[] = ["html", "markup", "quote-blind"];
+
+/**
+ * Start tags and their attributes in one linear pass. "/" and whitespace separate attributes; in
+ * the quoting modes a ">" inside a quoted value does not end the tag. Comments (to "-->", "--!>",
+ * or an abrupt "<!-->" / "<!--->") are skipped in every mode; an unclosed comment runs to the end.
+ * Fail-safe: an unterminated quote or the end of the file inside a tag never ends the scan early.
+ * The tag read so far is yielded, and the scan resumes right after the unterminated quote (the
+ * text before it was already read as this tag's attributes, so nothing is read twice). Hand-written
+ * rather than a regex: quote-aware regexes backtrack, and past a few MB JavaScriptCore silently
+ * returned no match, hiding later tags.
+ */
+export function* htmlTags(html: string, mode: TagMode = "html"): Generator<HtmlTag> {
   const n = html.length;
+  const quotes = mode !== "quote-blind";
   const commentEnd = forwardFinder(html, "-->");
   const commentBangEnd = forwardFinder(html, "--!>");
   const endTags = new Map<string, RegExp>();
-  let foreignDepth = 0;
-  /** True when `name` (lowercase) starts at `at` as a whole tag name. */
-  const nameAt = (at: number, name: string) => {
-    if (html.slice(at, at + name.length).toLowerCase() !== name) return false;
-    const c = html[at + name.length];
-    return c === undefined || isSpace(c) || c === "/" || c === ">";
-  };
   let i = 0;
-  while ((i = html.indexOf("<", i)) >= 0) {
+  scan: while ((i = html.indexOf("<", i)) >= 0) {
     if (html.startsWith("<!--", i)) {
       const k = i + 4;
       if (html[k] === ">") i = k + 1;
@@ -187,20 +191,19 @@ export function* htmlTags(html: string): Generator<HtmlTag> {
     }
     let j = i + 1;
     if (!isLetter(html[j])) {
-      if (html[j] === "/" && foreignDepth > 0 && (nameAt(j + 1, "svg") || nameAt(j + 1, "math"))) foreignDepth--;
       i = j;
       continue;
     }
     const nameStart = j;
     while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") j++;
     const tag: HtmlTag = { name: html.slice(nameStart, j).toLowerCase(), attrs: [] };
-    let selfClosing = false;
     for (;;) {
-      let slash = false;
-      while (j < n && (isSpace(html[j]) || html[j] === "/")) slash = html[j++] === "/";
-      if (j >= n) return; // end of file inside a tag
+      while (j < n && (isSpace(html[j]) || html[j] === "/")) j++;
+      if (j >= n) {
+        yield tag; // end of file inside a tag: everything up to it was read as attributes
+        return;
+      }
       if (html[j] === ">") {
-        selfClosing = slash; // "/>" right after a separator, as in <svg/>; in <svg a=b/> the "/" is part of the value
         j++;
         break;
       }
@@ -213,23 +216,28 @@ export function* htmlTags(html: string): Generator<HtmlTag> {
         j++;
         while (j < n && isSpace(html[j])) j++;
         const q = html[j];
-        if (q === '"' || q === "'") {
+        if (quotes && (q === '"' || q === "'")) {
           const end = html.indexOf(q, j + 1);
-          if (end < 0) return; // unterminated: the rest of the file is this value
+          if (end < 0) {
+            // Unterminated (this is the last quote of its kind): yield what we have, resume after it.
+            yield tag;
+            i = j + 1;
+            continue scan;
+          }
           value = html.slice(j + 1, end);
           j = end + 1;
         } else {
           const start = j;
           while (j < n && !isSpace(html[j]) && html[j] !== ">") j++;
           value = html.slice(start, j);
+          if (!quotes) value = value.replace(/^["']|["']$/g, "");
         }
       }
       tag.attrs.push([attr, value]);
     }
     yield tag;
     i = j;
-    if ((tag.name === "svg" || tag.name === "math") && !selfClosing) foreignDepth++;
-    else if (foreignDepth === 0 && RAW_TEXT.has(tag.name)) {
+    if (mode === "html" && RAW_TEXT.has(tag.name)) {
       let end = endTags.get(tag.name);
       if (!end) endTags.set(tag.name, (end = new RegExp(`</${tag.name}(?=[\\t\\n\\f\\r />])`, "gi")));
       end.lastIndex = i;
@@ -256,46 +264,51 @@ function refreshUrl(content: string): string | null {
 }
 
 /**
- * URLs in HTML attributes, entity-decoded. <a>/<area> href are navigation ("links"); a meta
- * refresh navigates without a click ("redirects"); everything else loads ("resources").
+ * URLs in HTML attributes, entity-decoded, from every TagMode, merged and deduplicated by
+ * attribute and value (first occurrence kept, html mode first). <a>/<area> href are navigation
+ * ("links"); a meta refresh navigates without a click ("redirects"); everything else loads
+ * ("resources"). The extra modes can add false positives (tags written inside a script string);
+ * those are warnings the owner can check or --force past, never a hidden load.
  */
 export function extractHtmlUrls(html: string): { resources: string[]; links: string[]; redirects: string[] } {
-  const resources: string[] = [];
-  const links: string[] = [];
-  const redirects: string[] = [];
-  for (const { name, attrs } of htmlTags(html)) {
-    if (name === "meta") {
-      const equiv = attrs.find(([a]) => a === "http-equiv");
-      const content = attrs.find(([a]) => a === "content");
-      if (equiv && content && decodeEntities(equiv[1]).trim().toLowerCase() === "refresh") {
-        const url = refreshUrl(decodeEntities(content[1]));
-        if (url) redirects.push(url);
-      }
-    }
-    for (const [attr, raw] of attrs) {
-      if (!URL_ATTRS.has(attr)) continue;
-      const value = decodeEntities(raw).trim();
-      if (!value) continue;
-      if (attr === "srcset" || attr === "imagesrcset") {
-        for (const part of value.split(",")) {
-          const url = part.trim().split(/\s+/)[0];
-          if (url) resources.push(url);
+  const out = { resources: [] as string[], links: [] as string[], redirects: [] as string[] };
+  const seen = new Set<string>();
+  const add = (list: keyof typeof out, attr: string, url: string) => {
+    const key = `${list}\0${attr}\0${url}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out[list].push(url);
+  };
+  for (const mode of TAG_MODES) {
+    for (const { name, attrs } of htmlTags(html, mode)) {
+      if (name === "meta") {
+        const equiv = attrs.find(([a]) => a === "http-equiv");
+        const content = attrs.find(([a]) => a === "content");
+        if (equiv && content && decodeEntities(equiv[1]).trim().toLowerCase() === "refresh") {
+          const url = refreshUrl(decodeEntities(content[1]));
+          if (url) add("redirects", "content", url);
         }
-      } else if (attr === "href" && (name === "a" || name === "area")) {
-        links.push(value);
-      } else {
-        resources.push(value);
+      }
+      for (const [attr, raw] of attrs) {
+        if (!URL_ATTRS.has(attr)) continue;
+        const value = decodeEntities(raw).trim();
+        if (!value) continue;
+        if (attr === "srcset" || attr === "imagesrcset") {
+          for (const part of value.split(",")) {
+            const url = part.trim().split(/\s+/)[0];
+            if (url) add("resources", attr, url);
+          }
+        } else if (attr === "href" && (name === "a" || name === "area")) {
+          add("links", attr, value);
+        } else {
+          add("resources", attr, value);
+        }
       }
     }
   }
-  return { resources, links, redirects };
+  return out;
 }
 
-/**
- * The unquoted form is non-empty and stops at quotes and parentheses (as CSS requires), so no
- * unclosed url( can make the regex rescan the rest of the file, and \s* on each side cannot trade
- * whitespace with an empty value. An empty url() is skipped; it loads nothing.
- */
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"'(]+))\s*\)/gi;
 const CSS_IMPORT = /@import\s+(?:"([^"]*)"|'([^']*)')/gi;
 
