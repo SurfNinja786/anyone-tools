@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
-import { PATHS, STATE_LOCK } from "../src/paths";
+import { PATHS, PUBLISH_LOCK, STATE_LOCK } from "../src/paths";
 import { defaultState, loadState, saveState, StateError, updateState, validateState, type HostState } from "../src/state";
 import { FakeSys } from "./helpers/fake-sys";
 
@@ -163,5 +163,10 @@ describe("loadState / saveState", () => {
       updateState(sys, async (s) => ({ ...s, lastAlertAt: 5 })),
     ]);
     expect(await loadState(sys)).toMatchObject({ port: 9001, lastAlertAt: 5 });
+  });
+
+  test("the publish and state locks are separate files in /run", () => {
+    expect(STATE_LOCK).toBe("/run/anyone-host.lock");
+    expect(PUBLISH_LOCK).toBe("/run/anyone-host.publish.lock");
   });
 });

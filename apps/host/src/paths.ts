@@ -29,6 +29,14 @@ export const PATHS = {
 
 /**
  * Held (sys.withLock) around every read-modify-write of the state file, so the watchdog and a
- * command never overwrite each other. In /run: root-only, and cleared at boot.
+ * command never overwrite each other. Keep it short: never hold it across a prompt, a sleep or a
+ * long step. In /run: root-only, and cleared at boot.
  */
 export const STATE_LOCK = "/run/anyone-host.lock";
+
+/**
+ * Held only around a publish's copy and `current` swap, so two publishes (or a publish and an
+ * uninstall) never interleave. Separate from STATE_LOCK so a long publish never makes the
+ * watchdog's short state update wait.
+ */
+export const PUBLISH_LOCK = "/run/anyone-host.publish.lock";
