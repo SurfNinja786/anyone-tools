@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:http";
 import net, { type AddressInfo } from "node:net";
-import { decodeChunked, httpGet, tcpReachable, type Dial } from "../src/http";
+import { decodeChunked, httpGet, type Dial } from "../src/http";
 
 let server: Server;
 let port = 0;
@@ -286,12 +286,5 @@ describe("decodeChunked", () => {
   });
   test("throws when the terminating chunk is missing", () => {
     expect(() => decodeChunked(Buffer.from("3\r\nabc\r\n"))).toThrow();
-  });
-});
-
-describe("tcpReachable", () => {
-  test("true for listening port, false for closed", async () => {
-    expect(await tcpReachable("127.0.0.1", port, 1000)).toBe(true);
-    expect(await tcpReachable("127.0.0.1", 1, 1000)).toBe(false);
   });
 });

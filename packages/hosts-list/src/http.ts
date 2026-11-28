@@ -1,4 +1,4 @@
-import net, { type Socket } from "node:net";
+import type { Socket } from "node:net";
 import { SocksClient } from "socks";
 
 export type Dial = (host: string, port: number, timeoutMs: number) => Promise<Socket>;
@@ -207,24 +207,5 @@ export async function httpGet(dial: Dial, host: string, path: string, opts: Http
     socket.write(
       `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\nConnection: close\r\n\r\n`,
     );
-  });
-}
-
-export function tcpReachable(host: string, port: number, timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const s = net.connect(port, host);
-    const t = setTimeout(() => {
-      s.destroy();
-      resolve(false);
-    }, timeoutMs);
-    s.once("connect", () => {
-      clearTimeout(t);
-      s.destroy();
-      resolve(true);
-    });
-    s.once("error", () => {
-      clearTimeout(t);
-      resolve(false);
-    });
   });
 }
