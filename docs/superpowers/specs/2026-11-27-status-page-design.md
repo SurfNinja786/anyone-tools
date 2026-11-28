@@ -212,9 +212,9 @@ VPS (dedicated to this project)
 ## Testing
 
 - **Unit tests (`bun test`):**
-  - Parse and verify a real signed list captured on 2026-11-27. The fixture is
-    fetched fresh during implementation, because the user-pasted copy has a
-    truncated signature footer.
+  - Parse and verify a real signed list captured on 2026-11-27 23:25:34 UTC (the
+    first, complete copy; verified with a prototype during planning — digest,
+    address checksum and Ed25519 signature all pass).
   - A copy with one byte changed must fail verification.
   - An expired list must fail.
   - An unpinned signer must fail.
