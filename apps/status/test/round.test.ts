@@ -120,6 +120,15 @@ describe("runRound", () => {
     expect(d.db.checksSince(0).length).toBe(4);
   });
 
+  test("published stats include the round that just ran (advancing clock)", async () => {
+    let t = T0;
+    const d = deps({ now: () => (t += 1000) });
+    const m = await runRound(d);
+    const up = m.sites.find((s) => s.domain === "up.anyone")!;
+    expect(up.stats.uptime24h).toBe(1);
+    expect(m.generatedAt).toBe(t);
+  });
+
   test("tampered list is rejected loudly and not used", async () => {
     const d = deps({
       fetchList: async () => {

@@ -55,8 +55,9 @@ export function buildModel(db: StatusDb, now: number, state: CheckerState): Page
   };
 }
 
-async function publish(d: RoundDeps, now: number, state: CheckerState): Promise<PageModel> {
-  const model = buildModel(d.db, now, state);
+/** Takes a fresh timestamp so the stats window includes checks stamped during this round. */
+async function publish(d: RoundDeps, state: CheckerState): Promise<PageModel> {
+  const model = buildModel(d.db, d.now(), state);
   await d.write("status.json", renderJson(model));
   await d.write("index.html", renderHtml(model));
   return model;
@@ -68,7 +69,7 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
   if (!(await d.socksReachable())) {
     if (!d.db.getMeta(META_OFFLINE)) d.db.setMeta(META_OFFLINE, String(now));
     d.log("warn", "anon SOCKS port unreachable; skipping round");
-    return publish(d, now, "offline");
+    return publish(d, "offline");
   }
 
   let entries: HostEntry[];
@@ -95,7 +96,7 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
     const last = loadLastGood(d.db);
     if (!last || last.validUntil <= now) {
       d.db.deleteMeta(META_OFFLINE);
-      return publish(d, now, "no-list");
+      return publish(d, "no-list");
     }
     entries = last.entries;
     state = "stale-list";
@@ -108,7 +109,7 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
     if (rows.length > 0 && rows.every((r) => !r.up)) {
       if (!d.db.getMeta(META_OFFLINE)) d.db.setMeta(META_OFFLINE, String(now));
       d.log("warn", "list fetch and all probes failed; treating anon client as not bootstrapped");
-      return publish(d, now, "offline");
+      return publish(d, "offline");
     }
     d.db.deleteMeta(META_OFFLINE);
   }
@@ -116,5 +117,5 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
   d.db.prune(now - 7 * DAY_MS);
   d.db.setMeta("last_round_at", String(now));
   d.log("info", `checked ${rows.length} sites: ${rows.filter((r) => r.up).length} up`);
-  return publish(d, now, state);
+  return publish(d, state);
 }
