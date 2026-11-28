@@ -45,6 +45,14 @@ describe("sys helpers", () => {
     expect(err.message).toBe("bad x failed (exit 3): l2 | l3 | l4 | l5 | l6");
   });
 
+  test("run treats a timeout as a failure even when the code looks fine", async () => {
+    const sys = new FakeSys().onExec(() => ({ code: 0, stdout: "partial", stderr: "", timedOut: true }));
+    const err = await run(sys, "apt-get", ["update"], { timeoutMs: 5 }).catch((e) => e);
+    expect(err).toBeInstanceOf(ExecError);
+    expect(err.timedOut).toBe(true);
+    expect(err.message).toBe("apt-get update timed out after 5 ms: partial");
+  });
+
   test("readTextIfExists returns null only for a missing file", async () => {
     const sys = new FakeSys().seedDir("/dir");
     expect(await readTextIfExists(sys, "/none")).toBeNull();

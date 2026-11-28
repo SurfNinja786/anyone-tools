@@ -1,17 +1,27 @@
 import { posix } from "node:path";
 
 export interface ExecResult {
+  /** Exit code. 124 after a timeout, 126 for a program that cannot run, 127 for a missing one. */
   code: number;
+  /** At most 1 MiB each; longer output ends with a truncation marker. */
   stdout: string;
   stderr: string;
+  /**
+   * True when the deadline passed (the child got SIGTERM, then SIGKILL 5 s later). Callers must
+   * treat it as a failure; `run` throws. realSys always sets it; fake handlers may leave it out.
+   */
+  timedOut?: boolean;
 }
 
 export interface ExecOptions {
-  /** Added to the inherited environment. */
+  /**
+   * Merged over the fixed base environment (PATH=/usr/sbin:/usr/bin:/sbin:/bin, LC_ALL=C, LANG=C,
+   * HOME=/root, plus JOURNAL_STREAM when set). Nothing else is inherited from our environment.
+   */
   env?: Record<string, string>;
   /** Written to the child's stdin. */
   input?: string;
-  /** Kill the child after this long. Default 10 minutes. */
+  /** Deadline for the whole run, output included. Default 10 minutes. */
   timeoutMs?: number;
 }
 
@@ -38,7 +48,10 @@ export interface FileInfo {
  * - stat, exists, readlink, rename, rm and symlink act on the link itself.
  */
 export interface Sys {
-  /** Runs a program directly (no shell). A missing program returns code 127. */
+  /**
+   * Runs a program directly (no shell) in a fixed environment (see ExecOptions.env). A missing
+   * program returns code 127, one that cannot be executed 126, a timeout 124 with timedOut.
+   */
   exec(cmd: string, args: string[], opts?: ExecOptions): Promise<ExecResult>;
   /** Follows symlinks. */
   readFile(path: string): Promise<Uint8Array>;
@@ -101,17 +114,25 @@ export class ExecError extends Error {
     readonly command: string,
     readonly code: number,
     readonly stderr: string,
+    readonly timedOut = false,
+    timeoutMs?: number,
   ) {
     const tail = stderr.trim().split("\n").filter(Boolean).slice(-5).join(" | ");
-    super(`${command} failed (exit ${code}): ${tail || "no error output"}`);
+    super(
+      timedOut
+        ? `${command} timed out${timeoutMs !== undefined ? ` after ${timeoutMs} ms` : ""}: ${tail || "no error output"}`
+        : `${command} failed (exit ${code}): ${tail || "no error output"}`,
+    );
     this.name = "ExecError";
   }
 }
 
-/** Runs a command and returns stdout; throws ExecError on a non-zero exit. */
+/** Runs a command and returns stdout; throws ExecError on a non-zero exit or a timeout. */
 export async function run(sys: Sys, cmd: string, args: string[], opts?: ExecOptions): Promise<string> {
   const r = await sys.exec(cmd, args, opts);
-  if (r.code !== 0) throw new ExecError([cmd, ...args].join(" "), r.code, r.stderr || r.stdout);
+  if (r.code !== 0 || r.timedOut) {
+    throw new ExecError([cmd, ...args].join(" "), r.code, r.stderr || r.stdout, r.timedOut === true, opts?.timeoutMs);
+  }
   return r.stdout;
 }
 

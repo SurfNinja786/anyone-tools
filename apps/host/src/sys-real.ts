@@ -205,15 +205,125 @@ async function mkdirExact(path: string, mode: number): Promise<void> {
 }
 
 const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
+/** After SIGTERM, a child that is still running gets SIGKILL this much later. */
+const DEFAULT_KILL_GRACE_MS = 5_000;
+/** Cap on each of stdout and stderr; the rest is read and dropped so the child never blocks. */
+export const MAX_EXEC_OUTPUT_BYTES = 1 << 20;
+export const EXEC_TRUNCATED_MARKER = `\n[anyone-host: output truncated at ${MAX_EXEC_OUTPUT_BYTES} bytes]\n`;
+
+/** Every child starts from this, not from our environment, so a caller's env cannot steer apt or nginx. */
+const BASE_ENV: Readonly<Record<string, string>> = {
+  PATH: "/usr/sbin:/usr/bin:/sbin:/bin",
+  LC_ALL: "C",
+  LANG: "C",
+  HOME: "/root",
+};
+/** Inherited when set: systemd's journal link, so a child's logs land in the watchdog's journal. */
+const INHERITED_ENV = ["JOURNAL_STREAM"] as const;
+
+function execEnv(extra: Record<string, string> = {}): Record<string, string> {
+  const env: Record<string, string> = { ...BASE_ENV };
+  for (const k of INHERITED_ENV) {
+    const v = process.env[k];
+    if (v !== undefined) env[k] = v;
+  }
+  return { ...env, ...extra };
+}
+
+/** Reads a stream to the end, keeping the first `cap` bytes. cancel() stops it at once. */
+function collect(stream: ReadableStream<Uint8Array>, cap: number) {
+  const reader = stream.getReader();
+  const kept: Uint8Array[] = [];
+  let size = 0;
+  let truncated = false;
+  const done = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        const room = cap - size;
+        if (value.length > room) truncated = true;
+        if (room > 0) {
+          const part = value.length > room ? value.subarray(0, room) : value;
+          kept.push(part);
+          size += part.length;
+        }
+      }
+    } catch {
+      // cancelled or the pipe broke: keep what arrived
+    }
+  })();
+  return {
+    done,
+    cancel: () => reader.cancel().catch(() => {}),
+    text(): string {
+      const bytes = new Uint8Array(size);
+      let at = 0;
+      for (const k of kept) {
+        bytes.set(k, at);
+        at += k.length;
+      }
+      return new TextDecoder().decode(bytes) + (truncated ? EXEC_TRUNCATED_MARKER : "");
+    },
+  };
+}
+
+export interface RealSysOptions {
+  /** SIGTERM to SIGKILL delay after a timeout. Default 5 s; tests shorten it. */
+  killGraceMs?: number;
+}
 
 function spawn(cmd: string, args: string[], opts: ExecOptions) {
   return Bun.spawn([cmd, ...args], {
     stdin: opts.input !== undefined ? new TextEncoder().encode(opts.input) : "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, ...opts.env },
-    timeout: opts.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
+    env: execEnv(opts.env),
   });
+}
+
+async function exec(cmd: string, args: string[], opts: ExecOptions, cfg: Required<RealSysOptions>): Promise<ExecResult> {
+  let proc: ReturnType<typeof spawn>;
+  try {
+    proc = spawn(cmd, args, opts);
+  } catch (e) {
+    const message = String((e as Error).message ?? e);
+    if (errCode(e) === "ENOENT") return { code: 127, stdout: "", stderr: message, timedOut: false };
+    if (errCode(e) === "EACCES") return { code: 126, stdout: "", stderr: message, timedOut: false };
+    throw e;
+  }
+  const out = collect(proc.stdout, MAX_EXEC_OUTPUT_BYTES);
+  const err = collect(proc.stderr, MAX_EXEC_OUTPUT_BYTES);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), opts.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS)));
+  // The deadline covers the reads too: a background grandchild can hold the pipes open after exit.
+  const finished = Promise.all([out.done, err.done, proc.exited]).then(() => "done" as const);
+  const winner = await Promise.race([finished, deadline]);
+  clearTimeout(timer);
+  if (winner === "done") return { code: proc.exitCode ?? 1, stdout: out.text(), stderr: err.text(), timedOut: false };
+
+  const kill = (sig: "SIGTERM" | "SIGKILL") => {
+    try {
+      proc.kill(sig);
+    } catch {
+      // already gone
+    }
+  };
+  kill("SIGTERM");
+  await Promise.all([out.cancel(), err.cancel()]);
+  let killer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    proc.exited,
+    new Promise<void>((r) => {
+      killer = setTimeout(() => {
+        kill("SIGKILL");
+        r();
+      }, cfg.killGraceMs);
+    }),
+  ]);
+  clearTimeout(killer);
+  await Promise.race([proc.exited, Bun.sleep(1_000)]); // SIGKILL is prompt; never hang on a stuck child
+  return { code: 124, stdout: out.text(), stderr: err.text(), timedOut: true };
 }
 
 function fileType(s: Stats): FileInfo["type"] {
@@ -223,21 +333,12 @@ function fileType(s: Stats): FileInfo["type"] {
   return "other";
 }
 
-export const realSys: Sys = {
-  async exec(cmd, args, opts = {}): Promise<ExecResult> {
-    let proc: ReturnType<typeof spawn>;
-    try {
-      proc = spawn(cmd, args, opts); // a missing program throws ENOENT here
-    } catch (e) {
-      return { code: 127, stdout: "", stderr: String((e as Error).message ?? e) };
-    }
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { code, stdout, stderr };
-  },
+export function createRealSys(options: RealSysOptions = {}): Sys {
+  const cfg: Required<RealSysOptions> = { killGraceMs: options.killGraceMs ?? DEFAULT_KILL_GRACE_MS };
+  return { ...fsSys, exec: (cmd, args, opts = {}) => exec(cmd, args, opts, cfg) };
+}
+
+const fsSys: Omit<Sys, "exec"> = {
 
   async readFile(path) {
     return new Uint8Array(await readFile(path));
@@ -319,3 +420,5 @@ export const realSys: Sys = {
   readlink: (path) => readlink(path),
   now: () => Date.now(),
 };
+
+export const realSys: Sys = createRealSys();
