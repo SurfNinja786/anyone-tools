@@ -177,7 +177,7 @@ async function otherInstancesWarning(sys: Sys): Promise<string[]> {
 }
 
 /**
- * Adds or refreshes our block. The original is backed up once to anonrc.anyone-host.bak; a config
+ * Adds or refreshes our block. The original is backed up once to PATHS.anonrcBackup; a config
  * anon rejects is replaced by the previous content before the error is thrown.
  */
 export async function applyAnonrc(sys: Sys, port: number): Promise<AnonrcChange> {
