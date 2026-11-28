@@ -171,8 +171,10 @@ anon looked exactly like a network outage, and restarts had no backoff):
    treated as a local-client fault.
 4. If the network is fine, restart `anon` and `nginx` (for a local-client fault,
    `anon` only), wait 2 minutes, and check again. A restart is skipped while the
-   restart backoff runs: 30 minutes after a restart that did not fix the site,
-   doubling after each further one, at most 4 hours, reset once the site is up.
+   restart backoff runs: at least 30 minutes after any restart, doubling after
+   each restart that did not fix the site, at most 4 hours. It resets only once
+   the site has stayed up for a whole backoff window, so a site that flaps
+   (recovers after each restart, then fails again) is not restarted every run.
    A skipped restart still gets the re-check and the alert logic.
 5. If the site is still down and alerts are on, send an ntfy alert. Send at most
    one alert per 6 hours.
