@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { WATCHDOG_WAIT_NOTE } from "../src/watchdog";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { parseArgs } from "../src/cli";
 import { makeSetupCommand, PRIVACY_NOTE, TMUX_HINT } from "../src/commands/setup";
@@ -119,7 +120,8 @@ describe("setup", () => {
     setTimeout(() => sys.nodes.delete(WATCHDOG_LOCK), 30);
     const t = makeCtx({ sys, net: keyNet() });
     expect(await setup(t.ctx, yes)).toBe(0);
-    expect(t.out.join("\n")).toContain("Waiting for a watchdog check in progress to finish");
+    expect(t.out.join("\n")).toContain(WATCHDOG_WAIT_NOTE);
+    expect(WATCHDOG_WAIT_NOTE).toBe("Waiting for a watchdog check in progress to finish (up to 16 minutes)...");
   });
 
   test("not root: exits before touching anything", async () => {

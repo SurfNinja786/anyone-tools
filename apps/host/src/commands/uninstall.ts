@@ -10,7 +10,7 @@ import { AnonrcError, unapplyAnonrc, VERIFY_ARGS } from "../system/anonrc";
 import { defaultSiteEnabled, foreignNginxSite, removeNginxSite } from "../system/nginx";
 import { ANON_UNIT, foreignWatchdogUnits, removeWatchdog, restartUnit, tryRestartUnit } from "../system/systemd";
 import { TIMEOUTS } from "../system/timeouts";
-import { holdWatchdogLock } from "../watchdog";
+import { holdWatchdogLock, WATCHDOG_WAIT_NOTE } from "../watchdog";
 import { backupKeys } from "./backup";
 
 export const DELETE_WORDS = "delete my keys";
@@ -107,7 +107,7 @@ export const uninstallCommand: Command = async (ctx, args) => {
   }
   await holdWatchdogLock(
     sys,
-    () => ctx.io.out("Waiting for a watchdog check in progress to finish (at most a few minutes)..."),
+    () => ctx.io.out(WATCHDOG_WAIT_NOTE),
     async () => {
       // B6: while the state folder is there, this or an earlier (interrupted) run may have removed
       // our block without restarting anon, so anon may still serve the old site.

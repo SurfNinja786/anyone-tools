@@ -4,7 +4,7 @@ import { WATCHDOG_LOCK } from "./paths";
 import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type AlertsConfig, type HostState, type WatchdogResult } from "./state";
 import type { Sys } from "./sys";
 import { ANON_UNIT } from "./system/systemd";
-import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN } from "./system/timeouts";
+import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN, WATCHDOG_WORST_CASE_MS } from "./system/timeouts";
 
 export interface ProbeResult {
   up: boolean;
@@ -287,6 +287,12 @@ export async function withWatchdogLock<T>(sys: Sys, log: (level: LogLevel, msg: 
     throw e;
   }
 }
+
+/**
+ * What setup and uninstall print while they wait for a watchdog run in progress: the run's worst
+ * case, rounded up to whole minutes (16 min for 928 s).
+ */
+export const WATCHDOG_WAIT_NOTE = `Waiting for a watchdog check in progress to finish (up to ${Math.ceil(WATCHDOG_WORST_CASE_MS / 60_000)} minutes)...`;
 
 /** Longer than any watchdog run can last: the unit's TimeoutStartSec, plus a minute for the kill. */
 export const WATCHDOG_LOCK_WAIT_MS = (WATCHDOG_TIMEOUT_START_MIN + 1) * 60_000;

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { WATCHDOG_WAIT_NOTE } from "../src/watchdog";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { parseArgs } from "../src/cli";
 import { ANONRC_KEPT_BACKUP, uninstallCommand } from "../src/commands/uninstall";
@@ -333,7 +334,8 @@ describe("uninstall", () => {
     setTimeout(() => sys.nodes.delete(WATCHDOG_LOCK), 30);
     const t = makeCtx({ sys });
     expect(await uninstallCommand(t.ctx, parseArgs(["uninstall", "--yes"]))).toBe(0);
-    expect(t.out.join("\n")).toContain("Waiting for a watchdog check in progress to finish");
+    expect(t.out.join("\n")).toContain(WATCHDOG_WAIT_NOTE);
+    expect(WATCHDOG_WAIT_NOTE).toBe("Waiting for a watchdog check in progress to finish (up to 16 minutes)...");
   });
 
   test("needs root", async () => {

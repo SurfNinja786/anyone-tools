@@ -17,7 +17,7 @@ import { ANON_KEY_SHA256, ANON_TERMS_URL, ensureAnonRepo, installPackages, prese
 import { ANON_UNIT, foreignWatchdogUnits, installWatchdog, removeWatchdog, restartUnit, stopUnit, tryRestartUnit } from "../system/systemd";
 import { TIMEOUTS } from "../system/timeouts";
 import { VERSION } from "../version";
-import { holdWatchdogLock } from "../watchdog";
+import { holdWatchdogLock, WATCHDOG_WAIT_NOTE } from "../watchdog";
 import { enableAlerts } from "./alerts";
 import { scanAndPublish } from "./publish";
 
@@ -304,7 +304,7 @@ export function makeSetupCommand(opts: SetupOptions = { anonKeySha256: ANON_KEY_
     // ---- configuration (rolled back on failure), with no watchdog run in between ----
     const state = await holdWatchdogLock(
       ctx.sys,
-      () => ctx.io.out("    Waiting for a watchdog check in progress to finish (at most a few minutes)..."),
+      () => ctx.io.out(`    ${WATCHDOG_WAIT_NOTE}`),
       () => configure(ctx, before, disableDefault, step),
     );
     if (!state) return 1;
