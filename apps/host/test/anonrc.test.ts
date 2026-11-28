@@ -119,6 +119,18 @@ describe("quoted values, as anon unquotes them", () => {
     expect(findRelaySettings('ORPort "\\x30"\n')).toEqual([]); // \x30 is "0"
     expect(findRelaySettings('ORPort "9\\t"\n')).toEqual(['ORPort "9\\t"']);
   });
+  test("\\X, and octal escapes of one to three digits, are undone as anon does", () => {
+    expect(findNonAnonymousSettings('HiddenServiceNonAnonymousMode "\\61"\n')).toEqual(['HiddenServiceNonAnonymousMode "\\61"']);
+    expect(findNonAnonymousSettings('HiddenServiceNonAnonymousMode "\\X31"\n')).toEqual(['HiddenServiceNonAnonymousMode "\\X31"']);
+    expect(findRelaySettings('ExitRelay "\\0611"\n')).toEqual([]); // \061 then "1": the value is "11"
+    expect(findRelaySettings('ORPort "\\60"\n')).toEqual([]); // \60 is "0"
+    expect(findRelaySettings('ORPort "\\0"\n')).toEqual(['ORPort "\\0"']); // a NUL byte, not "0"
+  });
+  test("an unterminated quote, a bad escape, or an octal value over 255 is refused, never read raw", () => {
+    for (const line of ['ORPort "0', 'ORPort "\\q"', 'ORPort "\\x3"', 'ORPort "\\777"']) {
+      expect(() => findRelaySettings(`${line}\n`)).toThrow(/quoted value anyone-host can't read/);
+    }
+  });
 });
 
 describe("findContinuations", () => {
@@ -261,6 +273,19 @@ describe("applyAnonrc", () => {
     await expect(applyAnonrc(sysWith('ExitRelay "1"\n'), 8091)).rejects.toThrow(/relay settings/);
     await expect(applyAnonrc(sysWith('HiddenServiceNonAnonymousMode "1"\n'), 8091)).rejects.toThrow(/reveal this server's location/);
     expect((await applyAnonrc(sysWith('ORPort "0" # c\n'), 8091)).changed).toBe(true);
+  });
+
+  test("refuses escaped non-anonymous values and an unterminated quote, changing nothing", async () => {
+    await expect(applyAnonrc(sysWith('HiddenServiceNonAnonymousMode "\\61"\n'), 8091)).rejects.toThrow(/reveal this server's location/);
+    await expect(applyAnonrc(sysWith('HiddenServiceNonAnonymousMode "\\X31"\n'), 8091)).rejects.toThrow(/reveal this server's location/);
+    const text = 'HiddenServiceNonAnonymousMode "1\n';
+    const sys = sysWith(text);
+    const before = sys.paths();
+    await expect(applyAnonrc(sys, 8091)).rejects.toThrow(
+      `${PATHS.anonrc} has a quoted value anyone-host can't read (an unterminated quote or a bad escape): HiddenServiceNonAnonymousMode "1.`,
+    );
+    expect(sys.paths()).toEqual(before);
+    expect(sys.text(PATHS.anonrc)).toBe(text);
   });
 
   test("refuses non-anonymous hidden-service modes, saying they reveal the server's location", async () => {

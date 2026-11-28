@@ -79,8 +79,8 @@ const ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t", '"': '"', "
 
 /**
  * The text of a quoted value, from the opening quote to the closing unescaped one, unescaped like
- * anon's unescape_string (\n \r \t \" \' \\, \xHH, \ooo). Null when it is unterminated or has
- * a bad escape; anon rejects such a config, and verify-config catches it.
+ * anon's unescape_string: \n \r \t \" \' \\, \xHH or \XHH, and octal \o, \oo or \ooo up to 255.
+ * Null when it is unterminated or has a bad escape; the caller refuses such a line.
  */
 function unquote(rest: string): string | null {
   let out = "";
@@ -92,15 +92,18 @@ function unquote(rest: string): string | null {
       continue;
     }
     const n = rest[i + 1] ?? "";
+    const octal = /^[0-7]{1,3}/.exec(rest.slice(i + 1, i + 4))?.[0];
     if (n in ESCAPES) {
       out += ESCAPES[n];
       i += 1;
-    } else if (n === "x" && /^[0-9a-fA-F]{2}$/.test(rest.slice(i + 2, i + 4))) {
+    } else if ((n === "x" || n === "X") && /^[0-9a-fA-F]{2}$/.test(rest.slice(i + 2, i + 4))) {
       out += String.fromCharCode(parseInt(rest.slice(i + 2, i + 4), 16));
       i += 3;
-    } else if (/^[0-7]{3}$/.test(rest.slice(i + 1, i + 4))) {
-      out += String.fromCharCode(parseInt(rest.slice(i + 1, i + 4), 8));
-      i += 3;
+    } else if (octal) {
+      const v = parseInt(octal, 8);
+      if (v > 255) return null;
+      out += String.fromCharCode(v);
+      i += octal.length;
     } else return null;
   }
   return null;
@@ -116,6 +119,13 @@ function settings(text: string): Setting[] {
     const rest = m[2]!;
     // A quoted value first: a "#" inside the quotes belongs to the value, not a comment.
     const quoted = rest.startsWith('"') ? unquote(rest) : null;
+    if (rest.startsWith('"') && quoted === null) {
+      // Fail closed: never fall back to the raw text of a value anyone-host cannot read.
+      throw new AnonrcError(
+        `${PATHS.anonrc} has a quoted value anyone-host can't read (an unterminated quote or a bad escape): ${line}. ` +
+          `Fix the quotes on that line, then run setup again.`,
+      );
+    }
     const hash = rest.indexOf("#");
     const value = quoted ?? (hash < 0 ? rest : rest.slice(0, hash)).trim();
     out.push({ line, key: m[1]!.toLowerCase().replace(/^[+/]/, ""), value });
