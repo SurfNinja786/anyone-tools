@@ -171,6 +171,45 @@ describe("runRound", () => {
     expect(line).toMatch(/^info: round finished in \d+\.\ds$/);
   });
 
+  test("write failing after insertChecks rejects, keeps the checks, and the next round republishes", async () => {
+    const d = deps();
+    const goodWrite = d.write;
+    d.write = async () => {
+      throw new Error("disk full");
+    };
+    await expect(runRound(d)).rejects.toThrow("disk full");
+    expect(d.db.checksSince(0).length).toBe(2);
+    expect(d.files["status.json"]).toBeUndefined();
+    d.write = goodWrite;
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("ok");
+    expect(d.db.checksSince(0).length).toBe(4);
+    expect(JSON.parse(d.files["status.json"]!).sites.length).toBe(2);
+    expect(d.files["index.html"]).toContain("up.anyone");
+  });
+
+  test("insertChecks throwing rejects the round", async () => {
+    const d = deps();
+    d.db.insertChecks = () => {
+      throw new Error("database is locked");
+    };
+    await expect(runRound(d)).rejects.toThrow("database is locked");
+  });
+
+  test("fetchList throwing a plain Error is handled as a fetch failure", async () => {
+    const d = deps();
+    await runRound(d);
+    d.fetchList = async () => {
+      throw new Error("socket hang up");
+    };
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("stale-list");
+    expect(d.logs.some((l) => l.startsWith("warn: hosts list rejected (fetch)") && l.includes("socket hang up"))).toBe(true);
+    expect(d.db.checksSince(0).length).toBe(4);
+  });
+
   test("tampered list is rejected loudly and not used", async () => {
     const d = deps({
       fetchList: async () => {
