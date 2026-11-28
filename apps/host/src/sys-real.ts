@@ -149,11 +149,14 @@ export async function procStartTime(pid: number): Promise<string | null> {
 
 /** "<pid> <starttime>": the start time tells a live holder from a later process that reused its pid. */
 const LOCK_TOKEN = /^(\d{1,10}) (\d{1,20})\n?$/;
+/** Written in place of our start time when /proc/self/stat cannot be read. Never judged stale. */
+const UNKNOWN_START_TIME = "0";
 
 /**
  * A lock is stale when its pid is dead, or alive with another start time (pid reused); its age does
  * not matter. Only an empty or unparsable file (a crash between create and write) is judged by
- * age, after LOCK_UNWRITTEN_STALE_MS. A live pid whose start time cannot be read is respected.
+ * age, after LOCK_UNWRITTEN_STALE_MS. A live pid whose start time cannot be read is respected, and
+ * so is a live pid whose lock says start time "0" (its holder could not read its own): unknown.
  */
 async function lockIsStale(path: string, mtimeMs: number): Promise<boolean> {
   const text = await readFileNoFollow(path, 64).then((b) => new TextDecoder().decode(b), () => "");
@@ -161,6 +164,7 @@ async function lockIsStale(path: string, mtimeMs: number): Promise<boolean> {
   if (!m) return Date.now() - mtimeMs > LOCK_UNWRITTEN_STALE_MS;
   const pid = Number(m[1]);
   if (!pidAlive(pid)) return true;
+  if (m[2] === UNKNOWN_START_TIME) return false;
   const started = await procStartTime(pid);
   return started !== null && started !== m[2];
 }
@@ -204,11 +208,13 @@ function releaseHeldLocksAndExit(code: number): never {
 }
 const onSigint = () => releaseHeldLocksAndExit(130);
 const onSigterm = () => releaseHeldLocksAndExit(143);
+const onSighup = () => releaseHeldLocksAndExit(129); // the SSH session closed
 
 function trackLock(path: string, id: { dev: bigint; ino: bigint }): void {
   if (heldLocks.size === 0) {
     process.on("SIGINT", onSigint);
     process.on("SIGTERM", onSigterm);
+    process.on("SIGHUP", onSighup);
   }
   heldLocks.set(path, id);
 }
@@ -218,6 +224,7 @@ function untrackLock(path: string): void {
   if (heldLocks.size === 0) {
     process.off("SIGINT", onSigint);
     process.off("SIGTERM", onSigterm);
+    process.off("SIGHUP", onSighup);
   }
 }
 
@@ -243,7 +250,7 @@ async function withLock<T>(path: string, fn: () => Promise<T>, timeoutMs = LOCK_
     const st = await fh.stat({ bigint: true });
     id = { dev: st.dev, ino: st.ino };
     trackLock(path, id);
-    await fh.writeFile(`${process.pid} ${(await procStartTime(process.pid)) ?? "0"}\n`);
+    await fh.writeFile(`${process.pid} ${(await procStartTime(process.pid)) ?? UNKNOWN_START_TIME}\n`);
     await fh.sync();
   } catch (e) {
     await fh.close();

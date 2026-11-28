@@ -152,6 +152,18 @@ describe("realSys.withLock stale locks", () => {
     await expect(realSys.withLock(lock, async () => "x", { timeoutMs: 150 })).rejects.toMatchObject({ code: "EBUSY" });
   });
 
+  test("a live pid whose lock says start time 0 (its own was unreadable) is unknown, so respected", async () => {
+    const lock = lockPath();
+    await writeFile(lock, `${process.pid} 0\n`);
+    await expect(realSys.withLock(lock, async () => "x", { timeoutMs: 150 })).rejects.toMatchObject({ code: "EBUSY" });
+  });
+
+  test("a dead pid's lock with start time 0 is still stale at once", async () => {
+    const lock = lockPath();
+    await writeFile(lock, `${DEAD_PID} 0\n`);
+    expect(await realSys.withLock(lock, async () => "got it", { timeoutMs: 200 })).toBe("got it");
+  });
+
   test("an empty or unreadable lock is respected for 30 s, then stale", async () => {
     const lock = lockPath();
     await writeFile(lock, "");
@@ -161,9 +173,9 @@ describe("realSys.withLock stale locks", () => {
     expect(await realSys.withLock(lock, async () => "got it", { timeoutMs: 200 })).toBe("got it");
   });
 
-  test("Ctrl-C (SIGINT) and SIGTERM while holding a lock remove it and exit 130 and 143", async () => {
+  test("Ctrl-C (SIGINT), SIGTERM and SIGHUP while holding a lock remove it and exit 130, 143 and 129", async () => {
     const sysPath = join(import.meta.dir, "../src/sys-real.ts");
-    for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+    for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
       const lock = lockPath();
       const script = `
         import { realSys } from ${JSON.stringify(sysPath)};
@@ -198,13 +210,14 @@ describe("realSys.withLock stale locks", () => {
   });
 
   test("signal handlers are removed when the last lock is released", async () => {
-    const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+    const counts = () => (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((s) => process.listenerCount(s));
+    const before = counts();
     await realSys.withLock(lockPath(), async () => {
       await realSys.withLock(lockPath(), async () => {
-        expect(process.listenerCount("SIGINT")).toBe(before[0]! + 1);
+        expect(counts()).toEqual(before.map((n) => n + 1));
       });
-      expect(process.listenerCount("SIGINT")).toBe(before[0]! + 1);
+      expect(counts()).toEqual(before.map((n) => n + 1));
     });
-    expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
+    expect(counts()).toEqual(before);
   });
 });

@@ -80,6 +80,9 @@ export interface Sys {
    * After opening, the descriptor's real path (/proc/self/fd) must be `within` joined with `path`'s
    * part below `within`. Otherwise a parent directory was swapped for a symlink after the walk, or
    * `path` is not under `within`: the handle is closed and EXDEV ("changed during publish") thrown.
+   * The check cannot see a hard link: a link inside `within` to a file elsewhere passes it. That is
+   * safe only because fs.protected_hardlinks=1 (the Debian/Ubuntu default) stops a user from
+   * hard-linking a file they do not own and cannot read and write, such as /etc/shadow.
    */
   copyFileNoFollow(src: string, dst: string, mode: number, opts?: { within?: string }): Promise<number>;
   /** Resolves every symlink in `path` (realpath(3)). ENOENT when anything along it is missing. */
@@ -92,7 +95,9 @@ export interface Sys {
    * (default 10 s), then throws EBUSY. A lock is stale, and taken over at once, when its pid is
    * dead or alive with another start time (a reused pid); age does not matter. An empty or
    * unparsable lock (a crash between create and write) is stale after 30 s. While a lock is held,
-   * SIGINT and SIGTERM remove it (only if it is still the inode we created) and exit 130 or 143.
+   * SIGINT, SIGTERM and SIGHUP remove it (only if it is still the inode we created) and exit 130,
+   * 143 or 129. A lock whose start time is "0" (its holder could not read its own) is respected
+   * while its pid is alive.
    * Not re-entrant: a nested call on the same path waits and fails.
    */
   withLock<T>(path: string, fn: () => Promise<T>, opts?: { timeoutMs?: number }): Promise<T>;
