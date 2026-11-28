@@ -33,19 +33,24 @@ export class StatusDb {
         up INTEGER NOT NULL, ms INTEGER, http_status INTEGER
       );
       CREATE INDEX IF NOT EXISTS checks_at ON checks(at);
+      CREATE INDEX IF NOT EXISTS checks_domain_at ON checks(domain, at);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
   }
 
+  /**
+   * Upserts the listed sites and marks every other site removed, by membership in `entries`.
+   * Call only with a list verified this round; an empty list marks every site removed.
+   */
   syncSites(entries: HostEntry[], at: number): void {
     const upsert = this.db.prepare(
       `INSERT INTO sites (domain, address, first_seen, last_listed, removed) VALUES (?1, ?2, ?3, ?3, 0)
-       ON CONFLICT(domain) DO UPDATE SET address = ?2, last_listed = ?3, removed = 0`,
+       ON CONFLICT(domain) DO UPDATE SET address = ?2, last_listed = MAX(last_listed, ?3), removed = 0`,
     );
-    const markRemoved = this.db.prepare("UPDATE sites SET removed = 1 WHERE last_listed < ?1");
+    const markRemoved = this.db.prepare("UPDATE sites SET removed = 1 WHERE domain NOT IN (SELECT value FROM json_each(?1))");
     this.db.transaction(() => {
       for (const e of entries) upsert.run(e.domain, e.address, at);
-      markRemoved.run(at);
+      markRemoved.run(JSON.stringify(entries.map((e) => e.domain)));
     })();
   }
 
@@ -80,8 +85,12 @@ export class StatusDb {
       .map((r) => ({ domain: r.domain, at: r.at, up: r.up === 1, ms: r.ms, httpStatus: r.http_status }));
   }
 
+  /** Deletes checks older than `before`, and removed sites last listed before it. */
   prune(before: number): void {
-    this.db.prepare("DELETE FROM checks WHERE at < ?").run(before);
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM checks WHERE at < ?").run(before);
+      this.db.prepare("DELETE FROM sites WHERE removed = 1 AND last_listed < ?").run(before);
+    })();
   }
 
   getMeta(key: string): string | null {

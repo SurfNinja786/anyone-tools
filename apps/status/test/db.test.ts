@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { StatusDb } from "../src/db";
 
@@ -16,6 +17,52 @@ describe("StatusDb", () => {
     ]);
     db.syncSites([A, B], 3000);
     expect(db.sites().find((s) => s.domain === "b.anyone")!.removed).toBe(false);
+  });
+
+  test("syncSites at the same timestamp twice marks the missing domain removed", () => {
+    const db = new StatusDb(":memory:");
+    db.syncSites([A, B], 1000);
+    db.syncSites([A], 1000);
+    const by = Object.fromEntries(db.sites().map((s) => [s.domain, s]));
+    expect(by["a.anyone"]!.removed).toBe(false);
+    expect(by["b.anyone"]!.removed).toBe(true);
+  });
+
+  test("syncSites with the clock going backwards still marks removed and never lowers last_listed", () => {
+    const db = new StatusDb(":memory:");
+    db.syncSites([A, B], 5000);
+    db.syncSites([A], 4000);
+    const by = Object.fromEntries(db.sites().map((s) => [s.domain, s]));
+    expect(by["a.anyone"]!.removed).toBe(false);
+    expect(by["a.anyone"]!.lastListed).toBe(5000);
+    expect(by["b.anyone"]!.removed).toBe(true);
+  });
+
+  test("syncSites with an empty list marks every site removed", () => {
+    const db = new StatusDb(":memory:");
+    db.syncSites([A, B], 1000);
+    db.syncSites([], 2000);
+    expect(db.sites().map((s) => s.removed)).toEqual([true, true]);
+  });
+
+  test("checks has a (domain, at) index", () => {
+    const db = new StatusDb(":memory:");
+    const raw = (db as unknown as { db: Database }).db;
+    const idx = raw.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'checks'").all();
+    expect(idx.map((r) => r.name)).toContain("checks_domain_at");
+  });
+
+  test("prune deletes removed sites last listed before the cutoff, keeps others", () => {
+    const db = new StatusDb(":memory:");
+    const C = { domain: "c.anyone", address: "ccc.anyone" };
+    db.syncSites([A, B, C], 1000);
+    db.syncSites([A, C], 2000); // b removed, last_listed 1000
+    db.syncSites([A], 3000); // c removed, last_listed 2000
+    db.prune(1500);
+    expect(db.sites().map((s) => [s.domain, s.removed])).toEqual([
+      ["a.anyone", false],
+      ["c.anyone", true],
+    ]);
   });
 
   test("insertChecks, checksSince, prune", () => {
