@@ -1,0 +1,126 @@
+import { sanitizeLogLine } from "@anyone-tools/common";
+import { posix } from "node:path";
+import { withHostLock } from "../locks";
+import { PATHS, PUBLISH_LOCK } from "../paths";
+import type { Sys } from "../sys";
+import { asSourceChanged, SourceChangedError, symlinkStaysInside, walkSource, type SourceTree, type WalkLimits } from "./walk";
+
+export const KEEP_RELEASES = 3;
+const RELEASE_ID = /^\d{8}T\d{6}Z(?:-\d{1,3})?$/;
+
+export class PublishError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PublishError";
+  }
+}
+
+export interface PublishResult {
+  id: string;
+  files: number;
+  bytes: number;
+  hasIndex: boolean;
+  pruned: string[];
+}
+
+export function releaseId(now: number): string {
+  return `${new Date(now).toISOString().slice(0, 19).replace(/[-:]/g, "")}Z`;
+}
+
+/**
+ * Copies the source folder into releases/<id> (files 0644, folders 0755, readable by nginx's
+ * www-data), then swaps the `current` symlink atomically: a temp link renamed over it. Keeps the
+ * newest KEEP_RELEASES releases. Refuses symlinks that are absolute or lead outside the folder.
+ *
+ * Pass `tree` (from walkSource) when the caller already walked and scanned the folder, so what is
+ * published is exactly what was scanned; `src` is then unused. Every file is copied from the
+ * resolved root with copyFileNoFollow(…, { within: root }): a file or parent folder swapped for a
+ * symlink after the walk, or a file whose size changed, is a SourceChangedError, and nothing is
+ * published. The copy, the swap and the pruning run under PUBLISH_LOCK.
+ */
+export async function publishSite(
+  sys: Sys,
+  src: string,
+  opts: { now: number; tree?: SourceTree; limits?: WalkLimits; webRoot?: string; lockTimeoutMs?: number },
+): Promise<PublishResult> {
+  const webRoot = opts.webRoot ?? PATHS.webRoot;
+  const releases = posix.join(webRoot, "releases");
+  const current = posix.join(webRoot, "current");
+  const { root, entries } = opts.tree ?? (await walkSource(sys, src, opts.limits));
+
+  const escaping = entries.filter((e) => e.kind === "symlink" && !symlinkStaysInside(e.rel, e.target ?? ""));
+  if (escaping.length > 0) {
+    const list = escaping.map((e) => `${sanitizeLogLine(e.rel)} -> ${sanitizeLogLine(e.target ?? "")}`).join(", ");
+    throw new PublishError(`refusing to publish: these links point outside the folder: ${list}`);
+  }
+
+  return withHostLock(
+    sys,
+    PUBLISH_LOCK,
+    async () => {
+      const currentInfo = await sys.stat(current);
+      if (currentInfo && currentInfo.type !== "symlink") {
+        throw new PublishError(`${current} is a real folder, not a link; move it away first`);
+      }
+
+      await sys.mkdir(webRoot, 0o755);
+      await sys.mkdir(releases, 0o755);
+      for (const name of await sys.readdir(releases)) {
+        if (name.startsWith(".staging-")) await sys.rm(posix.join(releases, name), { recursive: true });
+      }
+
+      const base = releaseId(opts.now);
+      let id = base;
+      for (let n = 1; await sys.exists(posix.join(releases, id)); n++) {
+        if (n > 999) throw new PublishError("too many releases in the same second");
+        id = `${base}-${n}`;
+      }
+
+      const staging = posix.join(releases, `.staging-${id}`);
+      let files = 0;
+      let bytes = 0;
+      try {
+        await sys.mkdir(staging, 0o755);
+        for (const e of entries) {
+          const to = posix.join(staging, e.rel);
+          if (e.kind === "dir") await sys.mkdir(to, 0o755);
+          else if (e.kind === "symlink") await sys.symlink(e.target!, to);
+          else {
+            let n: number;
+            try {
+              n = await sys.copyFileNoFollow(posix.join(root, e.rel), to, 0o644, { within: root });
+            } catch (err) {
+              throw asSourceChanged(err, e.rel);
+            }
+            if (n !== e.size) throw new SourceChangedError(e.rel, "ECHANGED");
+            files++;
+            bytes += n;
+          }
+        }
+        await sys.rename(staging, posix.join(releases, id));
+      } catch (e) {
+        await sys.rm(staging, { recursive: true }).catch(() => {});
+        throw e;
+      }
+      await sys.fsyncDir(releases);
+
+      const tmpLink = posix.join(webRoot, `.current-${id}.tmp`);
+      await sys.rm(tmpLink);
+      await sys.symlink(`releases/${id}`, tmpLink);
+      await sys.rename(tmpLink, current);
+      await sys.fsyncDir(webRoot);
+
+      const all = (await sys.readdir(releases)).filter((n) => RELEASE_ID.test(n)).sort().reverse();
+      const pruned: string[] = [];
+      for (const old of all.slice(KEEP_RELEASES)) {
+        if (old === id) continue;
+        await sys.rm(posix.join(releases, old), { recursive: true });
+        pruned.push(old);
+      }
+
+      const hasIndex = entries.some((e) => e.rel === "index.html" && e.kind !== "dir");
+      return { id, files, bytes, hasIndex, pruned };
+    },
+    { timeoutMs: opts.lockTimeoutMs },
+  );
+}

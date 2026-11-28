@@ -32,7 +32,11 @@ export class WalkError extends Error {
  * symlink after the walk: the readers refuse it (ELOOP, EXDEV, EFBIG, ...) and nothing is published.
  */
 export class SourceChangedError extends WalkError {
-  constructor(rel: string) {
+  /** The reader's error code (ELOOP, EXDEV, EFBIG, ...), or "ECHANGED" for a size that differs from the walk's. */
+  constructor(
+    rel: string,
+    readonly code: string,
+  ) {
     super(`${sanitizeLogLine(rel)} changed while anyone-host was reading the folder, or is not safe to read. Nothing was published; try again.`);
     this.name = "SourceChangedError";
   }
@@ -43,7 +47,7 @@ const CHANGED_CODES = new Set(["ELOOP", "EXDEV", "EFBIG", "ENOENT", "ENOTDIR", "
 /** Maps a read or copy error for `rel` to SourceChangedError when it means "the folder changed"; other errors pass through. */
 export function asSourceChanged(e: unknown, rel: string): Error {
   const code = (e as { code?: unknown } | null)?.code;
-  if (typeof code === "string" && CHANGED_CODES.has(code)) return new SourceChangedError(rel);
+  if (typeof code === "string" && CHANGED_CODES.has(code)) return new SourceChangedError(rel, code);
   return e instanceof Error ? e : new Error(String(e));
 }
 

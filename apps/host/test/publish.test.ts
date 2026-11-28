@@ -1,0 +1,147 @@
+import { describe, expect, test } from "bun:test";
+import { PATHS, PUBLISH_LOCK } from "../src/paths";
+import { KEEP_RELEASES, publishSite, PublishError, releaseId } from "../src/site/publish";
+import { SourceChangedError, walkSource } from "../src/site/walk";
+import { FakeSys } from "./helpers/fake-sys";
+
+const T0 = Date.UTC(2026, 10, 28, 10, 15, 0);
+
+function src(sys = new FakeSys({ now: T0 })): FakeSys {
+  return sys
+    .seedFile("/home/me/site/index.html", "<p>v1</p>", 0o600)
+    .seedFile("/home/me/site/img/a.png", "png", 0o755)
+    .seedLink("/home/me/site/img/same.png", "a.png");
+}
+
+describe("releaseId", () => {
+  test("UTC timestamp, sortable", () => {
+    expect(releaseId(T0)).toBe("20261128T101500Z");
+  });
+});
+
+describe("publishSite", () => {
+  test("copies into releases/<id> with files 0644 and folders 0755, then points current at it", async () => {
+    const sys = src();
+    const r = await publishSite(sys, "/home/me/site", { now: T0 });
+    expect(r).toEqual({ id: "20261128T101500Z", files: 2, bytes: 12, hasIndex: true, pruned: [] });
+    const rel = `${PATHS.releasesDir}/20261128T101500Z`;
+    expect(sys.text(`${rel}/index.html`)).toBe("<p>v1</p>");
+    expect((await sys.stat(`${rel}/index.html`))?.mode).toBe(0o644);
+    expect((await sys.stat(`${rel}/img/a.png`))?.mode).toBe(0o644); // executable bit dropped
+    expect((await sys.stat(`${rel}/img`))?.mode).toBe(0o755);
+    expect(await sys.readlink(`${rel}/img/same.png`)).toBe("a.png");
+    expect(await sys.readlink(PATHS.currentLink)).toBe("releases/20261128T101500Z");
+    expect(await sys.readdir(PATHS.webRoot)).toEqual(["current", "releases"]); // no temp link left
+    expect(sys.syncedDirs).toEqual([PATHS.releasesDir, PATHS.webRoot]); // after the rename, after the swap
+  });
+
+  test("keeps only the last 3 releases", async () => {
+    const sys = src();
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push((await publishSite(sys, "/home/me/site", { now: T0 + i * 1000 })).id);
+    expect(KEEP_RELEASES).toBe(3);
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual(ids.slice(2));
+    expect(await sys.readlink(PATHS.currentLink)).toBe(`releases/${ids[4]}`);
+  });
+
+  test("two publishes in the same second get distinct ids", async () => {
+    const sys = src();
+    const a = await publishSite(sys, "/home/me/site", { now: T0 });
+    const b = await publishSite(sys, "/home/me/site", { now: T0 });
+    expect([a.id, b.id]).toEqual(["20261128T101500Z", "20261128T101500Z-1"]);
+  });
+
+  test("refuses a symlink that points outside the folder, and changes nothing", async () => {
+    const sys = src().seedLink("/home/me/site/secret", "../../../etc/shadow");
+    const before = sys.paths();
+    await expect(publishSite(sys, "/home/me/site", { now: T0 })).rejects.toThrow(/outside the folder: secret -> /);
+    expect(sys.paths()).toEqual(before);
+  });
+
+  test("refuses to replace a real folder at current", async () => {
+    const sys = src().seedDir(PATHS.currentLink);
+    await expect(publishSite(sys, "/home/me/site", { now: T0 })).rejects.toThrow(PublishError);
+  });
+
+  test("reports a missing index.html", async () => {
+    const sys = new FakeSys().seedFile("/s/page.html", "x");
+    expect((await publishSite(sys, "/s", { now: T0 })).hasIndex).toBe(false);
+  });
+
+  test("removes leftover staging folders from an interrupted run", async () => {
+    const sys = src().seedFile(`${PATHS.releasesDir}/.staging-20200101T000000Z/x`, "old");
+    await publishSite(sys, "/home/me/site", { now: T0 });
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual(["20261128T101500Z"]);
+  });
+
+  test("a copy failure removes the staging folder and leaves current alone", async () => {
+    const sys = src();
+    await publishSite(sys, "/home/me/site", { now: T0 });
+    sys.seedFile("/home/me/site/img/broken.png", "x");
+    const realCopy = sys.copyFileNoFollow.bind(sys);
+    sys.copyFileNoFollow = async (src: string, dst: string, mode: number, opts?: { within?: string }) => {
+      if (src.endsWith("broken.png")) throw Object.assign(new Error("EIO: broken.png"), { code: "EIO" });
+      return realCopy(src, dst, mode, opts);
+    };
+    await expect(publishSite(sys, "/home/me/site", { now: T0 + 1000 })).rejects.toThrow(/EIO/);
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual(["20261128T101500Z"]);
+    expect(await sys.readlink(PATHS.currentLink)).toBe("releases/20261128T101500Z");
+  });
+
+  test("a parent folder swapped for a symlink after the walk fails with EXDEV and leaves every release alone", async () => {
+    const sys = src().seedFile("/home/me/outside/a.png", "not yours");
+    await publishSite(sys, "/home/me/site", { now: T0 });
+    const releasesBefore = sys.paths().filter((p) => p.startsWith(PATHS.releasesDir));
+    const tree = await walkSource(sys, "/home/me/site");
+    await sys.rename("/home/me/site/img", "/home/me/img-away");
+    await sys.symlink("/home/me/outside", "/home/me/site/img");
+    const err = await publishSite(sys, "/home/me/site", { now: T0 + 1000, tree }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SourceChangedError);
+    expect(err).toMatchObject({ code: "EXDEV" });
+    expect((err as Error).message).toContain("img/a.png changed while anyone-host was reading the folder");
+    expect(sys.paths().filter((p) => p.startsWith(PATHS.releasesDir))).toEqual(releasesBefore); // no staging folder left
+    expect(sys.text(`${PATHS.releasesDir}/20261128T101500Z/img/a.png`)).toBe("png");
+    expect(await sys.readlink(PATHS.currentLink)).toBe("releases/20261128T101500Z");
+    expect(await sys.exists(PUBLISH_LOCK)).toBe(false);
+  });
+
+  test("a file whose size changed since the walk is refused", async () => {
+    const sys = src();
+    const tree = await walkSource(sys, "/home/me/site");
+    sys.seedFile("/home/me/site/index.html", "<p>v2, longer</p>");
+    await expect(publishSite(sys, "/home/me/site", { now: T0, tree })).rejects.toMatchObject({ code: "ECHANGED" });
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual([]);
+  });
+
+  test("holds PUBLISH_LOCK during the copy and releases it after, on success and on failure", async () => {
+    const sys = src();
+    const held: boolean[] = [];
+    const realCopy = sys.copyFileNoFollow.bind(sys);
+    sys.copyFileNoFollow = async (s: string, d: string, m: number, o?: { within?: string }) => {
+      held.push(await sys.exists(PUBLISH_LOCK));
+      if (s.endsWith("fail.png")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+      return realCopy(s, d, m, o);
+    };
+    await publishSite(sys, "/home/me/site", { now: T0 });
+    expect(held).toEqual([true, true]);
+    expect(await sys.exists(PUBLISH_LOCK)).toBe(false);
+    sys.seedFile("/home/me/site/img/fail.png", "x");
+    await expect(publishSite(sys, "/home/me/site", { now: T0 + 1000 })).rejects.toThrow("EIO");
+    expect(await sys.exists(PUBLISH_LOCK)).toBe(false);
+  });
+
+  test("waits for another publish, then gives up with EBUSY and changes nothing", async () => {
+    const sys = src();
+    await sys.mkdir("/run/anyone-host", 0o700);
+    await sys.withLock(PUBLISH_LOCK, async () => {
+      await expect(publishSite(sys, "/home/me/site", { now: T0, lockTimeoutMs: 20 })).rejects.toMatchObject({ code: "EBUSY" });
+    });
+    expect(await sys.exists(PATHS.webRoot)).toBe(false);
+  });
+
+  test("never prunes folders that do not look like releases", async () => {
+    const sys = src().seedDir(`${PATHS.releasesDir}/keep-me`);
+    for (let i = 0; i < 4; i++) await publishSite(sys, "/home/me/site", { now: T0 + i * 1000 });
+    expect(await sys.readdir(PATHS.releasesDir)).toContain("keep-me");
+  });
+});

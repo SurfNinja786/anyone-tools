@@ -60,6 +60,7 @@ describe("asSourceChanged", () => {
       const e = asSourceChanged(Object.assign(new Error(code), { code }), "img/a.png");
       expect(e).toBeInstanceOf(SourceChangedError);
       expect(e).toBeInstanceOf(WalkError);
+      expect((e as SourceChangedError).code).toBe(code);
       expect(e.message).toBe(
         "img/a.png changed while anyone-host was reading the folder, or is not safe to read. Nothing was published; try again.",
       );
