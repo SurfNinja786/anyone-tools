@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
-import { PATHS } from "../src/paths";
-import { defaultState, loadState, saveState, StateError, validateState, type HostState } from "../src/state";
+import { PATHS, STATE_LOCK } from "../src/paths";
+import { defaultState, loadState, saveState, StateError, updateState, validateState, type HostState } from "../src/state";
 import { FakeSys } from "./helpers/fake-sys";
 
 const ADDRESS = LIVE_SIGNERS[0];
@@ -39,6 +39,13 @@ describe("validateState", () => {
     ["alerts not an object", (s) => (s.alerts = "on")],
     ["topic of the wrong shape while enabled", (s) => ((s.alerts as Record<string, unknown>).topic = "short")],
     ["server too long", (s) => ((s.alerts as Record<string, unknown>).server = "https://" + "a".repeat(3000))],
+    ["server on plain http (clearnet)", (s) => ((s.alerts as Record<string, unknown>).server = "http://ntfy.sh")],
+    ["server with another scheme", (s) => ((s.alerts as Record<string, unknown>).server = "ftp://ntfy.sh")],
+    ["server that is not a URL", (s) => ((s.alerts as Record<string, unknown>).server = "ntfy.sh")],
+    ["server with a short .anyone name", (s) => ((s.alerts as Record<string, unknown>).server = "http://mysite.anyone")],
+    ["server .anyone with a bad checksum", (s) => ((s.alerts as Record<string, unknown>).server = `http://${ADDRESS.replace(/^./, ADDRESS[0] === "a" ? "b" : "a")}`)],
+    ["server with credentials", (s) => ((s.alerts as Record<string, unknown>).server = "https://u:p@ntfy.sh")],
+    ["server with a path", (s) => ((s.alerts as Record<string, unknown>).server = "https://ntfy.sh/topic")],
     ["lastAlertAt a string", (s) => (s.lastAlertAt = "yesterday")],
     ["unknown outcome", (s) => ((s.lastCheck as Record<string, unknown>).outcome = "great")],
     ["detail too long", (s) => ((s.lastCheck as Record<string, unknown>).detail = "x".repeat(2001))],
@@ -51,6 +58,20 @@ describe("validateState", () => {
       expect(() => validateState(name === "not an object" ? "x" : s)).toThrow(StateError);
     });
   }
+
+  test("accepts the alert servers anyone-host can use", () => {
+    for (const server of [
+      "https://ntfy.sh",
+      "https://ntfy.example.org:8443/",
+      `http://${ADDRESS}`,
+      `http://${ADDRESS.toUpperCase()}:80/`,
+      `http://${ADDRESS}:8080`,
+    ]) {
+      const s = full();
+      s.alerts.server = server;
+      expect(validateState(s).alerts.server).toBe(server);
+    }
+  });
 
   test("a disabled alert config may have an empty topic", () => {
     const s = full();
@@ -90,5 +111,57 @@ describe("loadState / saveState", () => {
   test("valid JSON with an invalid schema raises StateError", async () => {
     const sys = new FakeSys().seedFile(PATHS.stateFile, JSON.stringify({ version: 1, port: "x" }), 0o600);
     await expect(loadState(sys)).rejects.toThrow(StateError);
+  });
+
+  test("keeps unknown top-level keys from a newer version through load and save", async () => {
+    const onDisk = { ...full(), future: { nested: [1, 2] }, note: "from v2" };
+    const sys = new FakeSys().seedFile(PATHS.stateFile, JSON.stringify(onDisk), 0o600);
+    const loaded = await loadState(sys);
+    expect(loaded.name).toBe("mysite.anyone");
+    expect(JSON.stringify(loaded)).not.toContain("future"); // not part of HostState
+    await saveState(sys, { ...loaded, name: "other.anyone" });
+    expect(JSON.parse(sys.text(PATHS.stateFile))).toEqual({ ...onDisk, name: "other.anyone" });
+  });
+
+  test("an unknown key can never override a known one", async () => {
+    const sys = new FakeSys().seedFile(PATHS.stateFile, JSON.stringify({ ...full(), extra: 1 }), 0o600);
+    const loaded = await loadState(sys);
+    await saveState(sys, { ...loaded, port: 9000 });
+    const saved = JSON.parse(sys.text(PATHS.stateFile));
+    expect(saved.port).toBe(9000);
+    expect(saved.extra).toBe(1);
+  });
+
+  test("save chowns the state dir to root only when running as root", async () => {
+    const sys = new FakeSys().seedDir(PATHS.stateDir, 0o700);
+    await sys.chown(PATHS.stateDir, 1000, 1000);
+    await saveState(sys, defaultState(), PATHS.stateFile, { asRoot: false });
+    expect(await sys.stat(PATHS.stateDir)).toMatchObject({ uid: 1000, gid: 1000 });
+    await saveState(sys, defaultState(), PATHS.stateFile, { asRoot: true });
+    expect(await sys.stat(PATHS.stateDir)).toMatchObject({ uid: 0, gid: 0, mode: 0o700 });
+  });
+
+  test("updateState runs load-modify-save under STATE_LOCK", async () => {
+    const sys = new FakeSys();
+    await saveState(sys, full());
+    let lockHeld = false;
+    const next = await updateState(sys, async (s) => {
+      lockHeld = await sys.exists(STATE_LOCK);
+      return { ...s, name: "renamed.anyone" };
+    });
+    expect(lockHeld).toBe(true);
+    expect(next.name).toBe("renamed.anyone");
+    expect((await loadState(sys)).name).toBe("renamed.anyone");
+    expect(await sys.exists(STATE_LOCK)).toBe(false);
+  });
+
+  test("concurrent updateState calls do not lose each other's change", async () => {
+    const sys = new FakeSys();
+    await saveState(sys, full());
+    await Promise.all([
+      updateState(sys, async (s) => (await Bun.sleep(20), { ...s, port: 9001 })),
+      updateState(sys, async (s) => ({ ...s, lastAlertAt: 5 })),
+    ]);
+    expect(await loadState(sys)).toMatchObject({ port: 9001, lastAlertAt: 5 });
   });
 });

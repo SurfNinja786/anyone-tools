@@ -1,5 +1,5 @@
 import { DOMAIN_PATTERN, isValidAddress } from "@anyone-tools/hosts-list";
-import { PATHS } from "./paths";
+import { PATHS, STATE_LOCK } from "./paths";
 import { readTextIfExists, writeFileAtomic, type Sys } from "./sys";
 
 export type WatchdogOutcome = "up" | "recovered" | "down" | "network";
@@ -59,6 +59,19 @@ function fail(field: string): never {
   throw new StateError(`invalid value for "${field}"`);
 }
 
+/** Parses an alert server: https://host[:port], or http://<56-character address>.anyone[:port]. */
+function validAlertServer(raw: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.username || u.password || u.search || u.hash || u.pathname !== "/") return false;
+  if (u.protocol === "https:") return true;
+  return u.protocol === "http:" && isValidAddress(u.hostname);
+}
+
 /** Checks every field; unknown keys are dropped. Throws StateError naming the first bad field. */
 export function validateState(v: unknown): HostState {
   if (!isObj(v)) throw new StateError("state is not a JSON object");
@@ -73,7 +86,9 @@ export function validateState(v: unknown): HostState {
   const a = v.alerts;
   if (!isObj(a)) fail("alerts");
   if (typeof a.enabled !== "boolean") fail("alerts.enabled");
-  if (typeof a.server !== "string" || a.server.length === 0 || a.server.length > 2048) fail("alerts.server");
+  if (typeof a.server !== "string" || a.server.length === 0 || a.server.length > 2048 || !validAlertServer(a.server)) {
+    fail("alerts.server");
+  }
   if (typeof a.topic !== "string" || (a.topic !== "" && !TOPIC_PATTERN.test(a.topic))) fail("alerts.topic");
   if (a.enabled && !TOPIC_PATTERN.test(a.topic)) fail("alerts.topic");
 
@@ -104,6 +119,15 @@ export function validateState(v: unknown): HostState {
   };
 }
 
+/**
+ * Top-level keys loadState did not recognise (written by a newer version). Kept on the loaded
+ * object under a symbol, so `{ ...state, x }` carries them along and saveState writes them back,
+ * while JSON.stringify and HostState never see them.
+ */
+const UNKNOWN_KEYS = Symbol("anyone-host.unknownStateKeys");
+const KNOWN_KEYS = new Set(Object.keys(defaultState()));
+type WithUnknown = HostState & { [UNKNOWN_KEYS]?: Record<string, unknown> };
+
 /** A missing file is a fresh install. Corrupt or invalid content is an error, never silently reset. */
 export async function loadState(sys: Sys, path: string = PATHS.stateFile): Promise<HostState> {
   const text = await readTextIfExists(sys, path);
@@ -114,18 +138,45 @@ export async function loadState(sys: Sys, path: string = PATHS.stateFile): Promi
   } catch {
     throw new StateError(`${path} is not valid JSON. Fix it, or move it away and run "anyone-host setup" again.`);
   }
+  let state: WithUnknown;
   try {
-    return validateState(parsed);
+    state = validateState(parsed);
   } catch (e) {
     throw new StateError(`${path}: ${(e as Error).message}. Fix it, or move it away and run "anyone-host setup" again.`);
   }
+  const unknown = Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter(([k]) => !KNOWN_KEYS.has(k)));
+  if (Object.keys(unknown).length > 0) state[UNKNOWN_KEYS] = unknown;
+  return state;
 }
 
-/** Writes atomically with mode 0600 in a 0700 directory. */
-export async function saveState(sys: Sys, state: HostState, path: string = PATHS.stateFile): Promise<void> {
+/**
+ * Writes atomically with mode 0600 in a 0700 directory (owned by root:root when we are root).
+ * Unknown keys that loadState kept are written back; known keys always win.
+ */
+export async function saveState(
+  sys: Sys,
+  state: HostState,
+  path: string = PATHS.stateFile,
+  opts: { asRoot?: boolean } = {},
+): Promise<void> {
   const valid = validateState(state);
+  const unknown = (state as WithUnknown)[UNKNOWN_KEYS] ?? {};
   const dir = path.slice(0, path.lastIndexOf("/"));
   await sys.mkdir(dir, 0o700);
   await sys.chmod(dir, 0o700);
-  await writeFileAtomic(sys, path, `${JSON.stringify(valid, null, 2)}\n`, 0o600);
+  if (opts.asRoot ?? process.getuid?.() === 0) await sys.chown(dir, 0, 0);
+  await writeFileAtomic(sys, path, `${JSON.stringify({ ...unknown, ...valid }, null, 2)}\n`, 0o600);
+}
+
+/** Load, change, save, all under STATE_LOCK. Use it for every read-modify-write of the state. */
+export async function updateState(
+  sys: Sys,
+  change: (state: HostState) => HostState | Promise<HostState>,
+  path: string = PATHS.stateFile,
+): Promise<HostState> {
+  return sys.withLock(STATE_LOCK, async () => {
+    const next = await change(await loadState(sys, path));
+    await saveState(sys, next, path);
+    return next;
+  });
 }

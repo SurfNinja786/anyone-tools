@@ -2,6 +2,8 @@
 export const PATHS = {
   stateDir: "/etc/anyone-host",
   stateFile: "/etc/anyone-host/config.json",
+  /** Root-only scratch space (0700) for files that hold secrets before they reach their destination. */
+  stateTmpDir: "/etc/anyone-host/tmp",
   osRelease: "/etc/os-release",
   anonBin: "/usr/bin/anon",
   anonrc: "/etc/anon/anonrc",
@@ -24,3 +26,9 @@ export const PATHS = {
   watchdogTimer: "/etc/systemd/system/anyone-host-watchdog.timer",
   binary: "/usr/local/bin/anyone-host",
 } as const;
+
+/**
+ * Held (sys.withLock) around every read-modify-write of the state file, so the watchdog and a
+ * command never overwrite each other. In /run: root-only, and cleared at boot.
+ */
+export const STATE_LOCK = "/run/anyone-host.lock";
