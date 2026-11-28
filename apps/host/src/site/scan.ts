@@ -73,13 +73,19 @@ const JS_EXT = /\.m?js$/i;
 const IMAGE_EXT = /\.(?:jpe?g|png)$/i;
 const EXTERNAL_SCHEMES = new Set(["http:", "https:", "ws:", "wss:", "ftp:"]);
 
+/** Strips C0 controls and spaces at both ends, by hand: /[\x00-\x20]+$/ is quadratic on a long run inside the value. */
+function trimControls(v: string): string {
+  let start = 0;
+  let end = v.length;
+  while (start < end && v.charCodeAt(start) <= 0x20) start++;
+  while (end > start && v.charCodeAt(end - 1) <= 0x20) end--;
+  return v.slice(start, end);
+}
+
 /** True for a URL that loads from (or links to) the normal internet rather than a .anyone host. */
 export function isExternalUrl(raw: string): boolean {
   // As browsers read a URL: tabs and newlines removed, "\\" taken as "/", outer controls and spaces trimmed.
-  const u = raw
-    .replace(/[\t\r\n]/g, "")
-    .replace(/\\/g, "/")
-    .replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "");
+  const u = trimControls(raw.replace(/[\t\r\n]/g, "").replace(/\\/g, "/"));
   const absolute = u.startsWith("//") ? `http:${u}` : u;
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(absolute)?.[1];
   if (!scheme || !EXTERNAL_SCHEMES.has(`${scheme.toLowerCase()}:`)) return false;
@@ -227,7 +233,12 @@ export function extractHtmlUrls(html: string): { resources: string[]; links: str
   return { resources, links, redirects };
 }
 
-const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)/gi;
+/**
+ * The unquoted form is non-empty and stops at quotes and parentheses (as CSS requires), so no
+ * unclosed url( can make the regex rescan the rest of the file, and \s* on each side cannot trade
+ * whitespace with an empty value. An empty url() is skipped; it loads nothing.
+ */
+const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"'(]+))\s*\)/gi;
 const CSS_IMPORT = /@import\s+(?:"([^"]*)"|'([^']*)')/gi;
 
 /** URLs in CSS url() and @import (in .css files and in <style>/style="" inside HTML). */

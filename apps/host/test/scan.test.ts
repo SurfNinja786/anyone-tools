@@ -95,6 +95,30 @@ describe("extractHtmlUrls", () => {
   });
 });
 
+describe("no regex backtracks quadratically", () => {
+  const fast = (f: () => unknown) => {
+    const started = performance.now();
+    const r = f();
+    expect(performance.now() - started).toBeLessThan(1000);
+    return r;
+  };
+  test('5 MB of url(" still finds a later url()', () => {
+    expect(fast(() => extractCssUrls(`${'url("'.repeat(1_000_000)}\n.a { background: url(https://x/a.png) }`))).toContain("https://x/a.png");
+  });
+  test("url( followed by 5 MB of spaces, and by unclosed unquoted values", () => {
+    expect(fast(() => extractCssUrls(`url(${" ".repeat(5_000_000)}x url(https://x/b.png)`))).toEqual(["https://x/b.png"]);
+    expect(fast(() => extractCssUrls("url(a ".repeat(800_000)))).toEqual([]);
+  });
+  test("@import with long runs of spaces or unclosed quotes", () => {
+    expect(fast(() => extractCssUrls(`@import${" ".repeat(5_000_000)}x`))).toEqual([]);
+    fast(() => extractCssUrls(`${'@import "'.repeat(500_000)}`)); // each quote closes at the next import: only speed matters
+  });
+  test("isExternalUrl on a 5 MB value with long runs of spaces and control characters", () => {
+    expect(fast(() => isExternalUrl(`x${" \x01".repeat(2_500_000)}x`))).toBe(false);
+    expect(fast(() => isExternalUrl(`${" \x01".repeat(2_500_000)}https://x.example${" ".repeat(1000)}`))).toBe(true);
+  });
+});
+
 describe("extractCssUrls", () => {
   test("url() in all quoting styles and @import with or without url()", () => {
     const css = `@import "https://a.example/x.css"; @import url('https://b.example/y.css');
