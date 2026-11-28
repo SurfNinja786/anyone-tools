@@ -44,6 +44,22 @@ export function tiff(opts: { gps: "latlon" | "version-only" | "none"; le?: boole
   return cat(le ? [0x49, 0x49] : [0x4d, 0x4d], u16(42, le), u32(8, le), ifd0, gpsIfd);
 }
 
+/**
+ * A TIFF block whose IFD0 has only an Exif sub-IFD pointer (0x8769); the GPS IFD pointer (0x8825)
+ * sits in that sub-IFD, as some cameras write it. `exifPointer` overrides the sub-IFD offset.
+ */
+export function tiffGpsInExifIfd(opts: { le?: boolean; exifPointer?: number; gps?: boolean } = {}): Uint8Array {
+  const le = opts.le ?? true;
+  const exifOffset = 8 + 2 + 12 + 4;
+  const gpsOffset = exifOffset + 2 + 12 + 4;
+  const ifd0 = [...u16(1, le), ...entry(0x8769, 4, 1, u32(opts.exifPointer ?? exifOffset, le), le), ...u32(0, le)];
+  const exif = opts.gps === false
+    ? [...u16(1, le), ...entry(0x9003, 2, 0, [], le), ...u32(0, le)]
+    : [...u16(1, le), ...entry(0x8825, 4, 1, u32(gpsOffset, le), le), ...u32(0, le)];
+  const gps = [...u16(1, le), ...entry(0x0002, 5, 3, u32(0, le), le), ...u32(0, le)];
+  return cat(le ? [0x49, 0x49] : [0x4d, 0x4d], u16(42, le), u32(8, le), ifd0, exif, gps);
+}
+
 const segment = (marker: number, body: Uint8Array) => cat([0xff, marker, ((body.length + 2) >> 8) & 0xff, (body.length + 2) & 0xff], body);
 
 export const app0Jfif = () => segment(0xe0, cat(latin1("JFIF\0"), [1, 1, 0, 0, 1, 0, 1, 0, 0]));

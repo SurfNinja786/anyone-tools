@@ -11,9 +11,11 @@ const MAX_INFLATED_BYTES = 1 << 20;
 /** Across every compressed chunk of one image, so many small bombs cannot add up to gigabytes of work. */
 const MAX_TOTAL_INFLATED_BYTES = 4 << 20;
 const GPS_IFD_POINTER = 0x8825;
+const EXIF_IFD_POINTER = 0x8769;
 const GPS_LATITUDE = 0x0002;
 const GPS_LONGITUDE = 0x0004;
-const XMP_GPS = /exif:GPS(?:Latitude|Longitude)/;
+/** Any namespace prefix, any case: exif:GPSLatitude, exifEX:GPSLongitude, drone-dji:GpsLatitude. */
+const XMP_GPS = /:GPS(?:Latitude|Longitude)\b/i;
 const EXIF_HEADER = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]; // "Exif\0\0"
 const XMP_HEADER = "http://ns.adobe.com/xap/1.0/\0";
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -44,8 +46,17 @@ export function tiffHasGps(t: Uint8Array): GpsCheck {
   };
   const ifd0 = readIfd(dv.getUint32(4, le));
   if (!ifd0) return "unreadable";
-  const pointer = ifd0.find((p) => dv.getUint16(p, le) === GPS_IFD_POINTER);
-  if (pointer === undefined) return "none";
+  const entryWithTag = (ifd: number[], tag: number) => ifd.find((p) => dv.getUint16(p, le) === tag);
+  let pointer = entryWithTag(ifd0, GPS_IFD_POINTER);
+  if (pointer === undefined) {
+    // Some writers put the GPS pointer in the Exif sub-IFD. Follow it once, with the same bounds.
+    const exifPointer = entryWithTag(ifd0, EXIF_IFD_POINTER);
+    if (exifPointer === undefined) return "none";
+    const exif = readIfd(dv.getUint32(exifPointer + 8, le));
+    if (!exif) return "unreadable";
+    pointer = entryWithTag(exif, GPS_IFD_POINTER);
+    if (pointer === undefined) return "none";
+  }
   const gps = readIfd(dv.getUint32(pointer + 8, le));
   if (!gps) return "gps"; // a GPS pointer we cannot follow: assume the worst
   const hasPosition = gps.some((p) => {
@@ -55,17 +66,22 @@ export function tiffHasGps(t: Uint8Array): GpsCheck {
   return hasPosition ? "gps" : "none";
 }
 
-/** Walks JPEG marker segments up to the start of scan, checking APP1 Exif and APP1 XMP. */
+/**
+ * Walks JPEG marker segments up to the start of scan, checking APP1 Exif and APP1 XMP. At most
+ * MAX_JPEG_SEGMENTS segments; fill bytes are not segments (every step moves forward, so the end of
+ * the buffer bounds them).
+ */
 export function jpegHasGps(b: Uint8Array): GpsCheck {
   let result: GpsCheck = "none";
   let i = 2;
-  for (let n = 0; n < MAX_JPEG_SEGMENTS; n++) {
+  for (let n = 0; n < MAX_JPEG_SEGMENTS; ) {
     if (i + 2 > b.length || b[i] !== 0xff) return worst(result, "unreadable");
     const m = b[i + 1]!;
     if (m === 0xff) {
       i += 1; // fill byte
       continue;
     }
+    n++;
     if (m === 0xd9 || m === 0xda) return result; // end of image, or start of scan: no metadata after this
     if ((m >= 0xd0 && m <= 0xd7) || m === 0x01) {
       i += 2; // markers without a length

@@ -12,6 +12,7 @@ import {
   png,
   textChunk,
   tiff,
+  tiffGpsInExifIfd,
   XMP_NO_GPS,
   XMP_WITH_GPS,
   ztxtChunk,
@@ -36,6 +37,14 @@ describe("tiffHasGps", () => {
     expect(tiffHasGps(tiff({ gps: "latlon", ifd0Count: 0xffff }))).toBe("unreadable");
     expect(tiffHasGps(tiff({ gps: "latlon", ifd0Count: 40 }))).toBe("unreadable");
   });
+  test("a GPS pointer in the Exif sub-IFD is followed too, both byte orders", () => {
+    expect(tiffHasGps(tiffGpsInExifIfd({ le: true }))).toBe("gps");
+    expect(tiffHasGps(tiffGpsInExifIfd({ le: false }))).toBe("gps");
+    expect(tiffHasGps(tiffGpsInExifIfd({ gps: false }))).toBe("none");
+  });
+  test("an Exif sub-IFD pointer that cannot be followed is unreadable", () => {
+    expect(tiffHasGps(tiffGpsInExifIfd({ exifPointer: 0x7fffffff }))).toBe("unreadable");
+  });
   test("a GPS pointer past the end is treated as GPS (assume the worst)", () => {
     expect(tiffHasGps(tiff({ gps: "latlon", gpsPointer: 0x7fffffff }))).toBe("gps");
   });
@@ -49,6 +58,12 @@ describe("jpegHasGps", () => {
     expect(jpegHasGps(jpeg(app0Jfif()))).toBe("none");
     expect(jpegHasGps(jpeg(app1Exif(tiff({ gps: "none" }))))).toBe("none");
   });
+  test("XMP GPS tags with any prefix and any case (drone-dji:GpsLatitude)", () => {
+    expect(jpegHasGps(jpeg(app1Xmp(`<rdf:Description drone-dji:GpsLatitude="51.5"/>`)))).toBe("gps");
+    expect(jpegHasGps(jpeg(app1Xmp(`<rdf:Description><exifEX:GPSLongitude>0.1</exifEX:GPSLongitude></rdf:Description>`)))).toBe("gps");
+    expect(jpegHasGps(jpeg(app1Xmp(`<rdf:Description exif:GPSLatitudeRef="N"/>`)))).toBe("none");
+    expect(pngHasGps(png(textChunk("XML:com.adobe.xmp", `<x drone-dji:gpslongitude="1"/>`)))).toBe("gps");
+  });
   test("XMP with GPS coordinates", () => {
     expect(jpegHasGps(jpeg(app1Xmp(XMP_WITH_GPS)))).toBe("gps");
     expect(jpegHasGps(jpeg(app1Xmp(XMP_NO_GPS)))).toBe("none");
@@ -57,6 +72,11 @@ describe("jpegHasGps", () => {
     const j = jpeg(app0Jfif(), app1Exif(tiff({ gps: "latlon" })));
     const withFill = cat(j.subarray(0, 2), [0xff, 0xff], j.subarray(2));
     expect(jpegHasGps(withFill)).toBe("gps");
+  });
+  test("any number of fill bytes is skipped: they are not segments", () => {
+    const j = jpeg(app0Jfif(), app1Exif(tiff({ gps: "latlon" })));
+    const fill = new Uint8Array(5000).fill(0xff);
+    expect(jpegHasGps(cat(j.subarray(0, 2), fill, j.subarray(2)))).toBe("gps");
   });
   test("a segment length past the end is unreadable", () => {
     expect(jpegHasGps(Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff, 0x45]))).toBe("unreadable");
