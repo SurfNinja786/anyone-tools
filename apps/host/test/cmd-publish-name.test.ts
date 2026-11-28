@@ -45,6 +45,28 @@ describe("publish", () => {
     expect(await sys.exists(PATHS.currentLink)).toBe(false);
   });
 
+  test("a key file or a key backup in the folder is refused even with --force", async () => {
+    for (const [name, data] of [
+      ["hs_ed25519_secret_key", "k"],
+      ["k.bin", "== ed25519v1-secret: type0 ==\0\0\0" + "x".repeat(64)],
+    ] as const) {
+      const sys = (await installed()).seedFile("/root/site/index.html", "x").seedFile(`/root/site/${name}`, data);
+      const t = makeCtx({ sys });
+      expect(await publishCommand(t.ctx, parseArgs(["publish", "/root/site", "--force"]))).toBe(1);
+      expect(t.out.join("\n")).toContain(`! ${name}: looks like a hidden-service key`);
+      expect(t.err.join("\n")).toContain("--force cannot override");
+      expect(await sys.exists(PATHS.currentLink)).toBe(false);
+    }
+  });
+
+  test("a 0600 file blocks without --force and is published with it", async () => {
+    const sys = (await installed()).seedFile("/root/site/index.html", "x").seedFile("/root/site/notes.txt", "mine", 0o600);
+    const t = makeCtx({ sys });
+    expect(await publishCommand(t.ctx, parseArgs(["publish", "/root/site"]))).toBe(1);
+    expect(t.out.join("\n")).toContain("! notes.txt: this file is private on disk (mode 600); publishing makes it public");
+    expect(await publishCommand(t.ctx, parseArgs(["publish", "/root/site", "--force"]))).toBe(0);
+  });
+
   test("info findings alone do not block", async () => {
     const sys = (await installed()).seedFile("/root/site/index.html", `<a href="https://example.com">x</a>`);
     const t = makeCtx({ sys });

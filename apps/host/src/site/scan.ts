@@ -16,7 +16,9 @@ export type FindingKind =
   | "symlink-outside"
   | "too-large"
   | "unscannable-tag"
-  | "external-url-in-text";
+  | "external-url-in-text"
+  | "secret-key"
+  | "private-file";
 
 /** "warn" blocks a publish unless --force; "info" is only shown. */
 export interface Finding {
@@ -626,6 +628,55 @@ export function decodeText(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes);
 }
 
+/** The hidden-service secret key's file name in anon's (and Tor's) key folder. */
+const HS_SECRET_KEY_NAME = "hs_ed25519_secret_key";
+/** Every file up to this size is checked for key content (a key file is 96 bytes; a key tar about 10 KiB). */
+const KEY_SCAN_BYTES = 64 * 1024;
+/** Tars are checked up to MAX_TEXT_BYTES, whatever their size limit as small files. */
+const TAR_EXT = /\.tar$/i;
+const KEY_PREFIXES = ["== ed25519v1-secret", "== ed25519v1-public"].map((p) => new TextEncoder().encode(p));
+
+function secretKeyFinding(rel: string): Finding {
+  return {
+    level: "warn",
+    kind: "secret-key",
+    file: rel,
+    detail: "looks like a hidden-service key (or a backup of one): anyone who has it can take over that address; publish always refuses this",
+  };
+}
+
+const startsWith = (b: Uint8Array, prefix: Uint8Array, at = 0) => b.length >= at + prefix.length && prefix.every((c, i) => b[at + i] === c);
+
+/** A C string field of a tar header. */
+function tarField(h: Uint8Array, at: number, len: number): string {
+  const f = h.subarray(at, at + len);
+  const end = f.indexOf(0);
+  return new TextDecoder("latin1").decode(end < 0 ? f : f.subarray(0, end));
+}
+
+/**
+ * True for an anon/Tor key file (by its "== ed25519v1-secret" or "-public" header), or a tar whose
+ * headers name hs_ed25519_secret_key (ustar name and prefix fields, and GNU long names). Bounded by
+ * the bytes given: one step per 512-byte header, data blocks skipped.
+ */
+export function looksLikeKey(b: Uint8Array): boolean {
+  if (KEY_PREFIXES.some((p) => startsWith(b, p))) return true;
+  for (let off = 0; off + 512 <= b.length; ) {
+    const h = b.subarray(off, off + 512);
+    if (h.every((c) => c === 0)) return false;
+    const ustar = tarField(h, 257, 6).startsWith("ustar");
+    const name = (ustar ? tarField(h, 345, 155) + "/" : "") + tarField(h, 0, 100);
+    const sizeField = tarField(h, 124, 12).trim();
+    if (!/^[0-7]+$/.test(sizeField)) return false; // not a tar (or a size we do not read)
+    const size = parseInt(sizeField, 8);
+    const typeflag = String.fromCharCode(h[156]!);
+    if (name.includes(HS_SECRET_KEY_NAME)) return true;
+    if (typeflag === "L" && tarField(b, off + 512, Math.min(size, 4096)).includes(HS_SECRET_KEY_NAME)) return true;
+    off += 512 + Math.ceil(size / 512) * 512;
+  }
+  return false;
+}
+
 /**
  * Reads a file the walk listed, never through a symlink at any level (within: the resolved root),
  * and at most `maxBytes`. A file that changed since the walk is a SourceChangedError.
@@ -671,6 +722,21 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
       continue;
     }
     if (e.kind !== "file") continue;
+    const st = await sys.stat(posix.join(root, e.rel)); // lstat; a swapped file fails later, in the read or the copy
+    if (st?.type === "file" && (st.mode & 0o004) === 0) {
+      out.push({ level: "warn", kind: "private-file", file: e.rel, detail: `this file is private on disk (mode ${(st.mode & 0o777).toString(8)}); publishing makes it public` });
+    }
+    if (posix.basename(e.rel) === HS_SECRET_KEY_NAME) {
+      out.push(secretKeyFinding(e.rel));
+      continue;
+    }
+    if (e.size <= KEY_SCAN_BYTES || (TAR_EXT.test(e.rel) && e.size <= MAX_TEXT_BYTES)) {
+      const head = await readListed(sys, root, e.rel, Math.max(KEY_SCAN_BYTES, MAX_TEXT_BYTES));
+      if (looksLikeKey(head)) {
+        out.push(secretKeyFinding(e.rel));
+        continue;
+      }
+    }
     if (IMAGE_EXT.test(e.rel)) {
       if (e.size > MAX_IMAGE_BYTES) {
         out.push({ level: "info", kind: "too-large", file: e.rel, detail: "too large to check for location data" });

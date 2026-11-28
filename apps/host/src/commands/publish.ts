@@ -3,16 +3,19 @@ import { posix } from "node:path";
 import { UsageError, type Command } from "../cli";
 import { requireRoot, type Ctx } from "../context";
 import { publishSite } from "../site/publish";
-import { blockingFindings, formatFindings, scanSite } from "../site/scan";
+import { blockingFindings, formatFindings, scanSite, type FindingKind } from "../site/scan";
 import { walkSource } from "../site/walk";
 import { loadState } from "../state";
 import { sourceTrustWarnings } from "../trust";
 
+/** Findings that --force cannot override. */
+const REFUSED_KINDS: ReadonlySet<FindingKind> = new Set(["symlink-outside", "secret-key"]);
+
 /**
  * Walks `dir` once, scans that tree, prints the findings, and publishes the same tree unless a
- * finding blocks it. Warnings ("!") need `force`; a link that leaves the folder is refused even
- * with `force` (publishSite would refuse it too). Returns true when published. A file changed
- * after the walk throws SourceChangedError (runCli prints its message).
+ * finding blocks it. Warnings ("!") need `force`; a link that leaves the folder (publishSite
+ * refuses it too) or a hidden-service key is refused even with `force`. Returns true when
+ * published. A file changed after the walk throws SourceChangedError (runCli prints its message).
  */
 export async function scanAndPublish(ctx: Ctx, dir: string, force: boolean): Promise<boolean> {
   const tree = await walkSource(ctx.sys, dir);
@@ -24,9 +27,12 @@ export async function scanAndPublish(ctx: Ctx, dir: string, force: boolean): Pro
     if (findings.length > 0) ctx.io.out(formatFindings(findings));
     for (const w of trust) ctx.io.out(`  i ${sanitizeLogLine(w)} (another user could swap files while anyone-host copies them)`);
   }
-  const refused = findings.filter((f) => f.kind === "symlink-outside");
+  const refused = findings.filter((f) => REFUSED_KINDS.has(f.kind));
   if (refused.length > 0) {
-    ctx.io.err(`Not published: ${refused.length} link(s) above point outside the folder. --force cannot override this; copy the files instead.`);
+    ctx.io.err(
+      `Not published: ${refused.length} finding(s) above can never be published (links that leave the folder, or hidden-service keys). ` +
+        "--force cannot override this; remove them from the folder (copy linked files in instead).",
+    );
     return false;
   }
   const blocking = blockingFindings(findings);

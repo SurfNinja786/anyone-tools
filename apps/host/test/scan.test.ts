@@ -578,3 +578,64 @@ describe("blockingFindings / formatFindings", () => {
     ]);
   });
 });
+
+/** A minimal ustar archive: one header per name (no data), then two zero blocks. */
+function ustar(names: string[]): Uint8Array {
+  const blocks: Uint8Array[] = [];
+  for (const name of names) {
+    const h = new Uint8Array(512);
+    h.set(new TextEncoder().encode(name), 0);
+    h.set(new TextEncoder().encode("00000000000\0"), 124); // size 0
+    h.set(new TextEncoder().encode("ustar\0"), 257);
+    blocks.push(h);
+  }
+  blocks.push(new Uint8Array(1024));
+  const out = new Uint8Array(blocks.length * 512 + 512);
+  blocks.forEach((b, i) => out.set(b, i * 512));
+  return out;
+}
+
+describe("private files and key files (Phase 5a review, I2)", () => {
+  const keyBytes = (kind: "secret" | "public") => {
+    const head = new TextEncoder().encode(`== ed25519v1-${kind}: type0 ==\0\0\0`);
+    const out = new Uint8Array(head.length + 64);
+    out.set(head);
+    return out;
+  };
+
+  test("a hidden-service key file (by content or by name) is a secret-key finding that blocks", async () => {
+    const sys = new FakeSys()
+      .seedFile("/s/index.html", "x")
+      .seedFile("/s/backup.bin", keyBytes("secret"))
+      .seedFile("/s/pub", keyBytes("public"))
+      .seedFile("/s/old/hs_ed25519_secret_key", "anything");
+    const f = await scanSite(sys, "/s");
+    expect(f.filter((x) => x.kind === "secret-key").map((x) => [x.level, x.file])).toEqual([
+      ["warn", "backup.bin"],
+      ["warn", "old/hs_ed25519_secret_key"],
+      ["warn", "pub"],
+    ]);
+  });
+
+  test("a tar holding a hidden-service key is a secret-key finding; another tar is not", async () => {
+    const sys = new FakeSys()
+      .seedFile("/s/keys.tar", ustar(["anyone-site/", "anyone-site/hostname", "anyone-site/hs_ed25519_secret_key"]))
+      .seedFile("/s/photos.tar", ustar(["a.jpg", "b.jpg"]));
+    const f = await scanSite(sys, "/s");
+    expect(f.filter((x) => x.kind === "secret-key").map((x) => x.file)).toEqual(["keys.tar"]);
+  });
+
+  test("a key tar with another extension, under the small-file cap, is found too", async () => {
+    const sys = new FakeSys().seedFile("/s/notes.txt", ustar(["x/hs_ed25519_secret_key"]));
+    expect((await scanSite(sys, "/s")).map((x) => x.kind)).toContain("secret-key");
+  });
+
+  test("a file that is not world-readable is a warning: publishing makes it public", async () => {
+    const sys = new FakeSys().seedFile("/s/index.html", "x").seedFile("/s/diary.txt", "private", 0o600).seedFile("/s/g.txt", "x", 0o640);
+    const f = await scanSite(sys, "/s");
+    expect(f.filter((x) => x.kind === "private-file")).toEqual([
+      { level: "warn", kind: "private-file", file: "diary.txt", detail: "this file is private on disk (mode 600); publishing makes it public" },
+      { level: "warn", kind: "private-file", file: "g.txt", detail: "this file is private on disk (mode 640); publishing makes it public" },
+    ]);
+  });
+});
