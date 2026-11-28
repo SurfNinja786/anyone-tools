@@ -3,40 +3,23 @@ import { ExecError, readText, readTextIfExists, run, writeFileAtomic } from "../
 import { FakeSys } from "./helpers/fake-sys";
 
 describe("FakeSys", () => {
-  test("writeFile needs an existing parent; mkdir is recursive and sets the mode", async () => {
+  // File-system behaviour is pinned for FakeSys and realSys together in sys-contract.test.ts.
+
+  test("resolve follows parent links, and the last one only when asked", () => {
+    const sys = new FakeSys().seedFile("/real/f", "x").seedLink("/alias", "/real").seedLink("/real/l", "f");
+    expect(sys.resolve("/alias/f", false)).toBe("/real/f");
+    expect(sys.resolve("/alias/l", false)).toBe("/real/l");
+    expect(sys.resolve("/alias/l", true)).toBe("/real/f");
+    expect(() => sys.resolve("/real/f/x", false)).toThrow(/ENOTDIR/);
+    expect(() => sys.resolve("/none/x", false)).toThrow(/ENOENT/);
+  });
+
+  test("resolve gives ELOOP after 40 links", () => {
     const sys = new FakeSys();
-    await expect(sys.writeFile("/a/b.txt", "x", 0o644)).rejects.toMatchObject({ code: "ENOENT" });
-    await sys.mkdir("/a/deep/er", 0o700);
-    expect((await sys.stat("/a/deep/er"))?.mode).toBe(0o700);
-    await sys.writeFile("/a/deep/er/f", "hi", 0o600);
-    expect(await readText(sys, "/a/deep/er/f")).toBe("hi");
-    expect((await sys.stat("/a/deep/er/f"))).toMatchObject({ type: "file", size: 2, mode: 0o600 });
-  });
-
-  test("readdir is sorted; rm needs recursive for a non-empty dir", async () => {
-    const sys = new FakeSys().seedFile("/d/b", "").seedFile("/d/a", "").seedFile("/d/sub/c", "");
-    expect(await sys.readdir("/d")).toEqual(["a", "b", "sub"]);
-    await expect(sys.rm("/d")).rejects.toMatchObject({ code: "ENOTEMPTY" });
-    await sys.rm("/d", { recursive: true });
-    expect(await sys.exists("/d/sub/c")).toBe(false);
-    await sys.rm("/missing"); // missing is fine
-  });
-
-  test("rename moves a whole tree and replaces a symlink atomically", async () => {
-    const sys = new FakeSys().seedFile("/r/x/1", "one").seedLink("/r/cur", "x").seedLink("/r/tmp", "y");
-    await sys.rename("/r/tmp", "/r/cur");
-    expect(await sys.readlink("/r/cur")).toBe("y");
-    expect(await sys.exists("/r/tmp")).toBe(false);
-    await sys.rename("/r/x", "/r/z");
-    expect(await readText(sys, "/r/z/1")).toBe("one");
-    expect(await sys.exists("/r/x")).toBe(false);
-  });
-
-  test("stat is lstat: a symlink reports itself, a dangling link exists", async () => {
-    const sys = new FakeSys().seedLink("/l", "/nowhere");
-    expect((await sys.stat("/l"))?.type).toBe("symlink");
-    expect(await sys.exists("/l")).toBe(true);
-    expect(await sys.stat("/nope")).toBeNull();
+    for (let i = 0; i < 41; i++) sys.seedLink(`/l${i}`, `/l${i + 1}`);
+    sys.seedFile("/l41", "end");
+    expect(() => sys.resolve("/l0", true)).toThrow(/ELOOP/);
+    expect(sys.resolve("/l1", true)).toBe("/l41");
   });
 
   test("exec records calls; newest matching handler wins; default succeeds", async () => {

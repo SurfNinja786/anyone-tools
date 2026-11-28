@@ -1,6 +1,57 @@
-import type { Stats } from "node:fs";
-import { chmod, chown, lstat, mkdir, readdir, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { isNotFound, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
+import { constants, type Stats } from "node:fs";
+import { chmod, lchown, lstat, mkdir, open, readdir, readFile, readlink, rename, rm, rmdir, stat, symlink } from "node:fs/promises";
+import { posix } from "node:path";
+import { isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
+
+const { O_WRONLY, O_RDONLY, O_CREAT, O_TRUNC, O_NOFOLLOW, O_NONBLOCK } = constants;
+/** O_NONBLOCK so a FIFO planted at the path cannot hang us; it has no effect on regular files. */
+const WRITE_FLAGS = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK;
+
+const errCode = (e: unknown): unknown => (e as { code?: unknown })?.code;
+
+/**
+ * chmod without following a symlink: lstat refuses a link, then the mode is set through an
+ * O_NOFOLLOW descriptor checked to be the same inode, so a swap after the lstat cannot redirect
+ * it. Paths that cannot be opened for reading (a socket, no read permission as non-root) fall
+ * back to a path chmod after the lstat check.
+ */
+async function chmodNoFollow(path: string, mode: number): Promise<void> {
+  const before = await lstat(path);
+  if (before.isSymbolicLink()) throw sysError("ELOOP", path, "refusing to chmod a symlink");
+  let fh;
+  try {
+    fh = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch (e) {
+    if (["EACCES", "EPERM", "ENXIO", "EOPNOTSUPP"].includes(errCode(e) as string)) return chmod(path, mode);
+    throw e;
+  }
+  try {
+    const now = await fh.stat();
+    if (now.ino !== before.ino || now.dev !== before.dev) throw sysError("EAGAIN", path, "path changed during chmod");
+    await fh.chmod(mode);
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Creates each missing component non-recursively and chmods it to exactly `mode`. */
+async function mkdirExact(path: string, mode: number): Promise<void> {
+  const abs = posix.resolve(path);
+  const parts = abs.split("/").filter(Boolean);
+  let cur = "";
+  for (let i = 0; i < parts.length; i++) {
+    cur += `/${parts[i]}`;
+    const last = i === parts.length - 1;
+    try {
+      await mkdir(cur, { mode });
+      await chmodNoFollow(cur, mode); // the umask must not win
+    } catch (e) {
+      if (errCode(e) !== "EEXIST") throw e;
+      const s = await stat(cur).catch(() => null); // follows: a symlink to a directory is fine
+      if (!s?.isDirectory()) throw sysError(last ? "EEXIST" : "ENOTDIR", path);
+    }
+  }
+}
 
 const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
 
@@ -42,18 +93,18 @@ export const realSys: Sys = {
   },
 
   async writeFile(path, data, mode) {
-    await writeFile(path, data, { mode });
-    await chmod(path, mode); // the umask and an existing file's mode must not win
+    const fh = await open(path, WRITE_FLAGS, mode); // ELOOP on a symlink, EISDIR on a directory
+    try {
+      if (!(await fh.stat()).isFile()) throw sysError("EINVAL", path, "not a regular file");
+      await fh.chmod(mode); // the umask and an existing file's mode must not win
+      await fh.writeFile(data);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
   },
 
-  async mkdir(path, mode) {
-    const existed = await lstat(path).then(
-      () => true,
-      () => false,
-    );
-    await mkdir(path, { recursive: true, mode });
-    if (!existed) await chmod(path, mode);
-  },
+  mkdir: (path, mode) => mkdirExact(path, mode),
 
   async exists(path) {
     try {
@@ -82,11 +133,23 @@ export const realSys: Sys = {
   rename: (from, to) => rename(from, to),
 
   async rm(path, opts = {}) {
-    await rm(path, { recursive: opts.recursive ?? false, force: true });
+    let s: Stats;
+    try {
+      s = await lstat(path);
+    } catch (e) {
+      if (isNotFound(e)) return;
+      throw e;
+    }
+    if (s.isDirectory() && !opts.recursive) await rmdir(path); // ENOTEMPTY unless empty
+    else await rm(path, { recursive: opts.recursive ?? false, force: true });
   },
 
-  chmod: (path, mode) => chmod(path, mode),
-  chown: (path, uid, gid) => chown(path, uid, gid),
+  chmod: (path, mode) => chmodNoFollow(path, mode),
+
+  async chown(path, uid, gid) {
+    if ((await lstat(path)).isSymbolicLink()) throw sysError("ELOOP", path, "refusing to chown a symlink");
+    await lchown(path, uid, gid); // never follows, even if the path is swapped after the lstat
+  },
   symlink: (target, path) => symlink(target, path),
   readlink: (path) => readlink(path),
   now: () => Date.now(),

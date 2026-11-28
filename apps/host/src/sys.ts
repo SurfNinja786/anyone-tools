@@ -26,14 +26,26 @@ export interface FileInfo {
 /**
  * Every local side effect anyone-host has. Production uses realSys (sys-real.ts); tests use
  * FakeSys (test/helpers/fake-sys.ts), so no test touches the real disk, systemctl, apt or anon.
- * Errors carry Node-style `code` values (ENOENT, EEXIST, ENOTEMPTY, EISDIR, ENOTDIR).
+ * test/sys-contract.test.ts runs the same cases against both, so the fake cannot drift.
+ *
+ * Errors carry Node-style `code` values (ENOENT, EEXIST, ENOTEMPTY, EISDIR, ENOTDIR, ELOOP, EINVAL).
+ *
+ * Symlink contract (anyone-host runs as root over folders other users can write to):
+ * - Calls that CHANGE a path never follow a symlink at the last component: writeFile, chmod and
+ *   chown throw ELOOP on a symlink (dangling or not) and leave its target alone. Symlinks in the
+ *   parent directories are followed, as the kernel does.
+ * - readFile, readdir and mkdir (an existing directory) follow symlinks, up to 40 hops (ELOOP).
+ * - stat, exists, readlink, rename, rm and symlink act on the link itself.
  */
 export interface Sys {
   /** Runs a program directly (no shell). A missing program returns code 127. */
   exec(cmd: string, args: string[], opts?: ExecOptions): Promise<ExecResult>;
-  /** Follows a symlink at the last path component. */
+  /** Follows symlinks. */
   readFile(path: string): Promise<Uint8Array>;
-  /** Creates or truncates; the file ends with exactly `mode`, whatever the umask. */
+  /**
+   * Creates or truncates; the file ends with exactly `mode`, whatever the umask. A symlink at
+   * `path` is refused with ELOOP (O_NOFOLLOW); mode and data land on the inode that was opened.
+   */
   writeFile(path: string, data: string | Uint8Array, mode: number): Promise<void>;
   /** Recursive; an existing directory is fine. A directory it creates ends with exactly `mode`. */
   mkdir(path: string, mode: number): Promise<void>;
@@ -41,18 +53,25 @@ export interface Sys {
   exists(path: string): Promise<boolean>;
   /** lstat: a symlink reports type "symlink". Null when missing. */
   stat(path: string): Promise<FileInfo | null>;
-  /** Entry names, sorted. */
+  /** Entry names, sorted. Follows symlinks. */
   readdir(path: string): Promise<string[]>;
   /** POSIX rename: atomic, replaces a file, symlink or empty directory at `to`. */
   rename(from: string, to: string): Promise<void>;
   /** A missing path is fine. A non-empty directory needs `recursive`. */
   rm(path: string, opts?: { recursive?: boolean }): Promise<void>;
+  /** Refuses a symlink with ELOOP. */
   chmod(path: string, mode: number): Promise<void>;
+  /** lchown semantics: refuses a symlink with ELOOP and never changes a link's target. */
   chown(path: string, uid: number, gid: number): Promise<void>;
   symlink(target: string, path: string): Promise<void>;
   readlink(path: string): Promise<string>;
   /** Milliseconds since the epoch. */
   now(): number;
+}
+
+/** The error shape both implementations throw for a refused symlink and other contract errors. */
+export function sysError(code: string, path: string, message = code): Error & { code: string; path: string } {
+  return Object.assign(new Error(`${message}: ${path}`), { code, path });
 }
 
 export class ExecError extends Error {

@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import type { ExecOptions, ExecResult, FileInfo, Sys } from "../../src/sys";
+import { sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "../../src/sys";
 
 type Node =
   | { kind: "file"; data: Uint8Array; mode: number; uid: number; gid: number }
@@ -16,9 +16,8 @@ export type ExecHandler = (cmd: string, args: string[], opts?: ExecOptions) => E
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-function fsError(code: string, path: string): Error {
-  return Object.assign(new Error(`${code}: ${path}`), { code });
-}
+/** Same shape as realSys's errors (see sysError in src/sys.ts). */
+const fsError = (code: string, path: string) => sysError(code, path);
 
 function norm(p: string): string {
   if (!p.startsWith("/")) throw new Error(`FakeSys needs absolute paths, got ${p}`);
@@ -89,14 +88,56 @@ export class FakeSys implements Sys {
     }
     for (const p of missing.reverse()) this.nodes.set(p, { kind: "dir", mode: 0o755, uid: 0, gid: 0 });
   }
-  private requireParent(path: string): void {
-    const parent = this.nodes.get(posix.dirname(path));
-    if (!parent) throw fsError("ENOENT", path);
-    if (parent.kind !== "dir") throw fsError("ENOTDIR", path);
-  }
   private descendants(path: string): string[] {
     const prefix = path === "/" ? "/" : `${path}/`;
     return [...this.nodes.keys()].filter((k) => k !== path && k.startsWith(prefix));
+  }
+
+  /**
+   * Walks `path` one component at a time the way the kernel does: symlinks in parent directories
+   * are always followed, the last component only when `followLast`. More than 40 links gives ELOOP.
+   * Returns the real key of the last component, which may not exist. Throws ENOENT or ENOTDIR for
+   * a missing or non-directory parent.
+   */
+  resolve(path: string, followLast: boolean): string {
+    let hops = 0;
+    const walk = (p: string, follow: boolean): string => {
+      const parts = norm(p).split("/").filter(Boolean);
+      let cur = "/";
+      for (let i = 0; i < parts.length; i++) {
+        const last = i === parts.length - 1;
+        const next = cur === "/" ? `/${parts[i]}` : `${cur}/${parts[i]}`;
+        const n = this.nodes.get(next);
+        if (n?.kind === "symlink" && (!last || follow)) {
+          if (++hops > 40) throw fsError("ELOOP", path);
+          cur = walk(posix.resolve(cur, n.target), true);
+        } else cur = next;
+        if (!last) {
+          const d = this.nodes.get(cur);
+          if (!d) throw fsError("ENOENT", path);
+          if (d.kind !== "dir") throw fsError("ENOTDIR", path);
+        }
+      }
+      return cur;
+    };
+    return walk(path, followLast);
+  }
+  /** The resolved key and node of an existing path; ENOENT when missing. */
+  private lookup(path: string, followLast: boolean): [string, Node] {
+    const key = this.resolve(path, followLast);
+    const n = this.nodes.get(key);
+    if (!n) throw fsError("ENOENT", path);
+    return [key, n];
+  }
+  /** The resolved key for a path about to be created or replaced: its parent must be a directory. */
+  private target(path: string): string {
+    const key = this.resolve(path, false);
+    if (key !== "/") {
+      const parent = this.nodes.get(posix.dirname(key));
+      if (!parent) throw fsError("ENOENT", path);
+      if (parent.kind !== "dir") throw fsError("ENOTDIR", path);
+    }
+    return key;
   }
 
   // ---- Sys ----
@@ -111,40 +152,62 @@ export class FakeSys implements Sys {
   }
 
   async readFile(path: string): Promise<Uint8Array> {
-    const p = norm(path);
-    let n = this.nodes.get(p);
-    if (n?.kind === "symlink") n = this.nodes.get(norm(posix.resolve(posix.dirname(p), n.target)));
-    if (!n) throw fsError("ENOENT", path);
+    const [, n] = this.lookup(path, true);
     if (n.kind === "dir") throw fsError("EISDIR", path);
     if (n.kind !== "file") throw fsError("ENOENT", path);
     return n.data.slice();
   }
 
   async writeFile(path: string, data: string | Uint8Array, mode: number): Promise<void> {
-    const p = norm(path);
-    this.requireParent(p);
-    if (this.nodes.get(p)?.kind === "dir") throw fsError("EISDIR", path);
+    const key = this.target(path);
+    const existing = this.nodes.get(key);
+    if (existing?.kind === "symlink") throw fsError("ELOOP", path);
+    if (existing?.kind === "dir") throw fsError("EISDIR", path);
     const bytes = typeof data === "string" ? enc.encode(data) : data.slice();
-    this.nodes.set(p, { kind: "file", data: bytes, mode, uid: 0, gid: 0 });
+    if (existing) {
+      existing.data = bytes; // same inode: owner kept, mode replaced
+      existing.mode = mode;
+    } else this.nodes.set(key, { kind: "file", data: bytes, mode, uid: 0, gid: 0 });
   }
 
   async mkdir(path: string, mode: number): Promise<void> {
-    const p = norm(path);
-    const n = this.nodes.get(p);
-    if (n) {
-      if (n.kind === "dir") return;
-      throw fsError("EEXIST", path);
+    const parts = norm(path).split("/").filter(Boolean);
+    let cur = "";
+    for (let i = 0; i < parts.length; i++) {
+      cur += `/${parts[i]}`;
+      const last = i === parts.length - 1;
+      let key: string;
+      try {
+        key = this.resolve(cur, true);
+      } catch (e) {
+        if ((e as { code?: string }).code === "ELOOP") throw fsError(last ? "EEXIST" : "ENOTDIR", path);
+        throw e;
+      }
+      const n = this.nodes.get(key);
+      if (!n) {
+        if (this.nodes.get(cur)?.kind === "symlink") throw fsError(last ? "EEXIST" : "ENOTDIR", path); // dangling link, as real mkdir sees it
+        this.nodes.set(key, { kind: "dir", mode, uid: 0, gid: 0 });
+      } else if (n.kind !== "dir") throw fsError(last ? "EEXIST" : "ENOTDIR", path);
     }
-    this.ensureParents(p);
-    this.nodes.set(p, { kind: "dir", mode, uid: 0, gid: 0 });
   }
 
   async exists(path: string): Promise<boolean> {
-    return this.nodes.has(norm(path));
+    try {
+      return this.nodes.has(this.resolve(path, false));
+    } catch (e) {
+      if ((e as { code?: string }).code === "ENOENT") return false;
+      throw e;
+    }
   }
 
   async stat(path: string): Promise<FileInfo | null> {
-    const n = this.nodes.get(norm(path));
+    let n: Node | undefined;
+    try {
+      n = this.nodes.get(this.resolve(path, false));
+    } catch (e) {
+      if ((e as { code?: string }).code === "ENOENT") return null;
+      throw e;
+    }
     if (!n) return null;
     if (n.kind === "file") return { type: "file", size: n.data.length, mode: n.mode, uid: n.uid, gid: n.gid };
     if (n.kind === "dir") return { type: "dir", size: 0, mode: n.mode, uid: n.uid, gid: n.gid };
@@ -152,28 +215,25 @@ export class FakeSys implements Sys {
   }
 
   async readdir(path: string): Promise<string[]> {
-    const p = norm(path);
-    const n = this.nodes.get(p);
-    if (!n) throw fsError("ENOENT", path);
+    const [key, n] = this.lookup(path, true);
     if (n.kind !== "dir") throw fsError("ENOTDIR", path);
     return [...this.nodes.keys()]
-      .filter((k) => k !== p && posix.dirname(k) === p)
+      .filter((k) => k !== key && posix.dirname(k) === key)
       .map((k) => posix.basename(k))
       .sort();
   }
 
   async rename(from: string, to: string): Promise<void> {
-    const src = norm(from);
-    const dst = norm(to);
-    const n = this.nodes.get(src);
-    if (!n) throw fsError("ENOENT", from);
-    this.requireParent(dst);
+    const [src, n] = this.lookup(from, false);
+    const dst = this.target(to);
+    if (src === dst) return;
+    if (n.kind === "dir" && dst.startsWith(`${src}/`)) throw fsError("EINVAL", to);
     const existing = this.nodes.get(dst);
     if (existing?.kind === "dir") {
       if (n.kind !== "dir") throw fsError("EISDIR", to);
       if (this.descendants(dst).length > 0) throw fsError("ENOTEMPTY", to);
-    }
-    const moved = [src, ...this.descendants(src)];
+    } else if (existing && n.kind === "dir") throw fsError("ENOTDIR", to);
+    const moved = [src, ...(n.kind === "dir" ? this.descendants(src) : [])];
     const entries = moved.map((k) => [k, this.nodes.get(k)!] as const);
     for (const k of moved) this.nodes.delete(k);
     this.nodes.delete(dst);
@@ -181,39 +241,41 @@ export class FakeSys implements Sys {
   }
 
   async rm(path: string, opts: { recursive?: boolean } = {}): Promise<void> {
-    const p = norm(path);
+    let p: string;
+    try {
+      p = this.resolve(path, false);
+    } catch (e) {
+      if ((e as { code?: string }).code === "ENOENT") return;
+      throw e;
+    }
     const n = this.nodes.get(p);
     if (!n) return;
-    const below = this.descendants(p);
-    if (n.kind === "dir" && below.length > 0 && !opts.recursive) throw fsError("ENOTEMPTY", path);
+    const below = n.kind === "dir" ? this.descendants(p) : [];
+    if (below.length > 0 && !opts.recursive) throw fsError("ENOTEMPTY", path);
     for (const k of [p, ...below]) this.nodes.delete(k);
   }
 
   async chmod(path: string, mode: number): Promise<void> {
-    const n = this.nodes.get(norm(path));
-    if (!n) throw fsError("ENOENT", path);
-    if (n.kind !== "symlink") n.mode = mode;
+    const [, n] = this.lookup(path, false);
+    if (n.kind === "symlink") throw fsError("ELOOP", path);
+    n.mode = mode;
   }
 
   async chown(path: string, uid: number, gid: number): Promise<void> {
-    const n = this.nodes.get(norm(path));
-    if (!n) throw fsError("ENOENT", path);
-    if (n.kind !== "symlink") {
-      n.uid = uid;
-      n.gid = gid;
-    }
+    const [, n] = this.lookup(path, false);
+    if (n.kind === "symlink") throw fsError("ELOOP", path);
+    n.uid = uid;
+    n.gid = gid;
   }
 
   async symlink(target: string, path: string): Promise<void> {
-    const p = norm(path);
-    this.requireParent(p);
+    const p = this.target(path);
     if (this.nodes.has(p)) throw fsError("EEXIST", path);
     this.nodes.set(p, { kind: "symlink", target });
   }
 
   async readlink(path: string): Promise<string> {
-    const n = this.nodes.get(norm(path));
-    if (!n) throw fsError("ENOENT", path);
+    const [, n] = this.lookup(path, false);
     if (n.kind !== "symlink") throw fsError("EINVAL", path);
     return n.target;
   }
