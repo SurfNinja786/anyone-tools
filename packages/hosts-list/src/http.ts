@@ -89,7 +89,7 @@ export async function httpGet(dial: Dial, host: string, path: string, opts: Http
       const headerEnd = all.indexOf("\r\n\r\n");
       if (headerEnd < 0) return finish(new Error(`incomplete headers from ${host}`));
       const headers = all.subarray(0, headerEnd).toString("latin1").toLowerCase();
-      let body = all.subarray(headerEnd + 4);
+      let body: Buffer = all.subarray(headerEnd + 4);
       try {
         if (/\r\ntransfer-encoding:\s*chunked/.test(headers)) body = decodeChunked(body);
       } catch (e) {
