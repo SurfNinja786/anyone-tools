@@ -71,8 +71,39 @@ interface Setting {
   line: string;
   /** Lowercased, with a leading "+" (append) or "/" (clear) removed. "%include" stays as is. */
   key: string;
-  /** Without an inline "# comment", trimmed. */
+  /** As anon reads it: a quoted value unquoted and unescaped, else without an inline "# comment". */
   value: string;
+}
+
+const ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t", '"': '"', "'": "'", "\\": "\\" };
+
+/**
+ * The text of a quoted value, from the opening quote to the closing unescaped one, unescaped like
+ * anon's unescape_string (\n \r \t \" \' \\, \xHH, \ooo). Null when it is unterminated or has
+ * a bad escape; anon rejects such a config, and verify-config catches it.
+ */
+function unquote(rest: string): string | null {
+  let out = "";
+  for (let i = 1; i < rest.length; i++) {
+    const c = rest[i]!;
+    if (c === '"') return out;
+    if (c !== "\\") {
+      out += c;
+      continue;
+    }
+    const n = rest[i + 1] ?? "";
+    if (n in ESCAPES) {
+      out += ESCAPES[n];
+      i += 1;
+    } else if (n === "x" && /^[0-9a-fA-F]{2}$/.test(rest.slice(i + 2, i + 4))) {
+      out += String.fromCharCode(parseInt(rest.slice(i + 2, i + 4), 16));
+      i += 3;
+    } else if (/^[0-7]{3}$/.test(rest.slice(i + 1, i + 4))) {
+      out += String.fromCharCode(parseInt(rest.slice(i + 1, i + 4), 8));
+      i += 3;
+    } else return null;
+  }
+  return null;
 }
 
 /** Every setting line outside our block. */
@@ -81,12 +112,26 @@ function settings(text: string): Setting[] {
   for (const raw of removeBlock(text).split("\n")) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const [key = "", ...rest] = line.split(/\s+/);
-    const hash = rest.join(" ").indexOf("#");
-    const value = (hash < 0 ? rest.join(" ") : rest.join(" ").slice(0, hash)).trim();
-    out.push({ line, key: key.toLowerCase().replace(/^[+/]/, ""), value });
+    const m = /^(\S+)\s*(.*)$/.exec(line)!;
+    const rest = m[2]!;
+    // A quoted value first: a "#" inside the quotes belongs to the value, not a comment.
+    const quoted = rest.startsWith('"') ? unquote(rest) : null;
+    const hash = rest.indexOf("#");
+    const value = quoted ?? (hash < 0 ? rest : rest.slice(0, hash)).trim();
+    out.push({ line, key: m[1]!.toLowerCase().replace(/^[+/]/, ""), value });
   }
   return out;
+}
+
+/**
+ * Non-comment lines outside our block that end in a backslash. anon joins them with the next line
+ * (dropping comment lines in between), which this parser does not model, so they are refused.
+ */
+export function findContinuations(text: string): string[] {
+  return removeBlock(text)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#") && l.endsWith("\\"));
 }
 
 /** Lines outside our block that would make this machine a relay, bridge or exit. */
@@ -129,6 +174,13 @@ export interface AnonrcChange {
 
 /** Throws on anything that must not run next to our hidden service. */
 function refuseUnsafe(text: string): void {
+  const continued = findContinuations(text);
+  if (continued.length > 0) {
+    throw new AnonrcError(
+      `${PATHS.anonrc} has ${continued.join("; ")}. anyone-host can't check line continuations in anonrc; ` +
+        `join the line and run setup again.`,
+    );
+  }
   const includes = findIncludes(text);
   if (includes.length > 0) {
     throw new AnonrcError(

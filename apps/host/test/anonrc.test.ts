@@ -4,6 +4,7 @@ import {
   anonrcBlock,
   AnonrcError,
   applyAnonrc,
+  findContinuations,
   findIncludes,
   findNonAnonymousSettings,
   findRelaySettings,
@@ -103,6 +104,29 @@ describe("findRelaySettings", () => {
   });
   test("keys match in any case", () => {
     expect(findRelaySettings("oRpOrT 443\nexitRELAY 1\nEXITPOLICY ACCEPT *:*\nbridgerelay 1\n")).toHaveLength(4);
+  });
+});
+
+describe("quoted values, as anon unquotes them", () => {
+  test('"1" counts as 1 and "0" as 0, with a # after the closing quote as a comment', () => {
+    expect(findNonAnonymousSettings('HiddenServiceNonAnonymousMode "1"\n')).toEqual(['HiddenServiceNonAnonymousMode "1"']);
+    expect(findRelaySettings('ExitRelay "1"\n')).toEqual(['ExitRelay "1"']);
+    expect(findRelaySettings('ORPort "0" # c\n')).toEqual([]);
+  });
+  test("a # inside quotes is part of the value, and escapes are undone", () => {
+    expect(findRelaySettings('ExitPolicy "reject #x" \n')).toEqual([]);
+    expect(findRelaySettings('ExitPolicy "#\\" accept *:*"\n')).toEqual(['ExitPolicy "#\\" accept *:*"']);
+    expect(findRelaySettings('ORPort "\\x30"\n')).toEqual([]); // \x30 is "0"
+    expect(findRelaySettings('ORPort "9\\t"\n')).toEqual(['ORPort "9\\t"']);
+  });
+});
+
+describe("findContinuations", () => {
+  test("a non-comment line ending in a backslash, outside our block", () => {
+    expect(findContinuations("ORPort\\\n9001\n")).toEqual(["ORPort\\"]);
+    expect(findContinuations("%include\\\n/etc/anon/x\n")).toEqual(["%include\\"]);
+    expect(findContinuations("# a comment \\\nSocksPort 9050\n")).toEqual([]);
+    expect(findContinuations(USER)).toEqual([]);
   });
 });
 
@@ -219,6 +243,24 @@ describe("applyAnonrc", () => {
     );
     expect(sys.paths()).toEqual(before);
     expect(sys.text(PATHS.anonrc)).toBe("%include /etc/anon/anonrc.d\n");
+  });
+
+  test("refuses a line continuation it cannot check, and changes nothing", async () => {
+    for (const text of ["ORPort\\\n9001\n", "%include\\\n/etc/anon/anonrc.d\n"]) {
+      const sys = sysWith(text);
+      const before = sys.paths();
+      await expect(applyAnonrc(sys, 8091)).rejects.toThrow(
+        "anyone-host can't check line continuations in anonrc; join the line and run setup again.",
+      );
+      expect(sys.paths()).toEqual(before);
+      expect(sys.text(PATHS.anonrc)).toBe(text);
+    }
+  });
+
+  test("refuses quoted relay and non-anonymous values", async () => {
+    await expect(applyAnonrc(sysWith('ExitRelay "1"\n'), 8091)).rejects.toThrow(/relay settings/);
+    await expect(applyAnonrc(sysWith('HiddenServiceNonAnonymousMode "1"\n'), 8091)).rejects.toThrow(/reveal this server's location/);
+    expect((await applyAnonrc(sysWith('ORPort "0" # c\n'), 8091)).changed).toBe(true);
   });
 
   test("refuses non-anonymous hidden-service modes, saying they reveal the server's location", async () => {
