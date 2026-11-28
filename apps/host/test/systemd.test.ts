@@ -1,0 +1,102 @@
+import { describe, expect, test } from "bun:test";
+import { posix } from "node:path";
+import { PATHS, STATE_LOCK } from "../src/paths";
+import {
+  ANON_UNIT,
+  installWatchdog,
+  isActive,
+  removeWatchdog,
+  restartUnit,
+  watchdogServiceUnit,
+  watchdogTimerUnit,
+} from "../src/system/systemd";
+import { FakeSys } from "./helpers/fake-sys";
+
+describe("unit files", () => {
+  test("the service is a hardened oneshot that runs the hidden watchdog command", () => {
+    const u = watchdogServiceUnit();
+    for (const line of [
+      "Type=oneshot",
+      `ExecStart=${PATHS.binary} watchdog`,
+      "After=network-online.target anon@default.service nginx.service",
+      "TimeoutStartSec=9min",
+      "NoNewPrivileges=true",
+      "ProtectSystem=strict",
+      `ReadWritePaths=${PATHS.stateDir} ${posix.dirname(STATE_LOCK)}`,
+      "ProtectHome=true",
+      "PrivateTmp=true",
+      "PrivateDevices=true",
+      "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+    ]) {
+      expect(u).toContain(`${line}\n`);
+    }
+    expect(u).not.toContain("[Install]"); // the timer starts it
+  });
+  test("the binary is called by its absolute path and the state lock's folder is writable", () => {
+    expect(PATHS.binary).toBe("/usr/local/bin/anyone-host");
+    expect(posix.dirname(STATE_LOCK)).toBe("/run"); // ProtectSystem=strict would make it read-only
+  });
+  test("the timer runs every 10 minutes", () => {
+    const t = watchdogTimerUnit();
+    expect(t).toContain("OnBootSec=5min\n");
+    expect(t).toContain("OnUnitActiveSec=10min\n");
+    expect(t).toContain("WantedBy=timers.target\n");
+  });
+  test("restarts and checks use anon@default", () => {
+    expect(ANON_UNIT).toBe("anon@default");
+  });
+});
+
+describe("installWatchdog / removeWatchdog", () => {
+  test("writes both units 0644, reloads systemd, enables and starts the timer", async () => {
+    const sys = new FakeSys();
+    await installWatchdog(sys);
+    expect(sys.text(PATHS.watchdogService)).toBe(watchdogServiceUnit());
+    expect(sys.text(PATHS.watchdogTimer)).toBe(watchdogTimerUnit());
+    expect((await sys.stat(PATHS.watchdogTimer))?.mode).toBe(0o644);
+    expect(sys.commands()).toEqual(["systemctl daemon-reload", "systemctl enable --now anyone-host-watchdog.timer"]);
+  });
+  test("remove stops the timer, deletes both units, reloads, and tolerates a timer that is already gone", async () => {
+    const sys = new FakeSys().onExec((cmd, args) => (args[0] === "disable" ? { code: 1, stdout: "", stderr: "not loaded" } : undefined));
+    await installWatchdog(sys);
+    await removeWatchdog(sys);
+    expect(await sys.exists(PATHS.watchdogService)).toBe(false);
+    expect(await sys.exists(PATHS.watchdogTimer)).toBe(false);
+    expect(sys.commands().slice(-2)).toEqual(["systemctl disable --now anyone-host-watchdog.timer", "systemctl daemon-reload"]);
+  });
+  test("a disable that times out is a failure and leaves the units, so a re-run can finish", async () => {
+    const sys = new FakeSys().onExec((_c, args) => (args[0] === "disable" ? { code: 124, stdout: "", stderr: "", timedOut: true } : undefined));
+    await installWatchdog(sys);
+    await expect(removeWatchdog(sys)).rejects.toThrow(/timed out/);
+    expect(await sys.exists(PATHS.watchdogService)).toBe(true);
+    expect(await sys.exists(PATHS.watchdogTimer)).toBe(true);
+  });
+});
+
+describe("systemctl helpers", () => {
+  test("isActive returns systemctl's word even with a non-zero exit", async () => {
+    const sys = new FakeSys().onExec((_c, args) =>
+      args[1] === "nginx" ? { code: 3, stdout: "inactive\n", stderr: "" } : { code: 0, stdout: "active\n", stderr: "" },
+    );
+    expect(await isActive(sys, ANON_UNIT)).toBe("active");
+    expect(await isActive(sys, "nginx")).toBe("inactive");
+    expect(sys.commands()[0]).toBe("systemctl is-active anon@default");
+  });
+  test("isActive says unknown when systemctl prints nothing", async () => {
+    const sys = new FakeSys().onExec(() => ({ code: 1, stdout: "", stderr: "" }));
+    expect(await isActive(sys, "x")).toBe("unknown");
+  });
+  test("isActive says unknown after a timeout, whatever was printed", async () => {
+    const sys = new FakeSys().onExec(() => ({ code: 124, stdout: "active\n", stderr: "", timedOut: true }));
+    expect(await isActive(sys, ANON_UNIT)).toBe("unknown");
+  });
+  test("restartUnit throws on a timeout", async () => {
+    const sys = new FakeSys().onExec(() => ({ code: 124, stdout: "", stderr: "", timedOut: true }));
+    await expect(restartUnit(sys, ANON_UNIT)).rejects.toThrow(/timed out/);
+  });
+  test("restartUnit runs systemctl restart and throws on failure", async () => {
+    const sys = new FakeSys().onExec(() => ({ code: 1, stdout: "", stderr: "Job failed" }));
+    await expect(restartUnit(sys, ANON_UNIT)).rejects.toThrow(/Job failed/);
+    expect(sys.commands()).toEqual(["systemctl restart anon@default"]);
+  });
+});
