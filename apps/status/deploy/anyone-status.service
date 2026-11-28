@@ -1,0 +1,44 @@
+# systemd unit for the Anyone status checker.
+# Install: cp to /etc/systemd/system/, then systemctl daemon-reload && systemctl enable --now anyone-status
+[Unit]
+Description=Anyone network status checker
+After=network-online.target anon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anyone-status
+Group=anyone-status
+WorkingDirectory=/opt/anyone-tools
+ExecStart=/usr/local/bin/bun apps/status/src/main.ts
+
+# Defaults that match the directories below. /etc/anyone-status.env overrides them
+# (the leading "-" means the file is optional).
+Environment=DB_PATH=/var/lib/anyone-status/status.db
+Environment=OUT_DIR=/var/www/anyone-status
+# Bun's transpiler cache would try to write under $HOME, which is read-only here.
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+EnvironmentFile=-/etc/anyone-status.env
+
+# Restart after a crash or a database error (exit 1), but not after a config error
+# (exit 2): restarting cannot fix a bad setting, so it would only fill the log.
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=2
+
+# systemd creates /var/lib/anyone-status, owned by the service user, and keeps it writable.
+StateDirectory=anyone-status
+StateDirectoryMode=0750
+# The web root must exist before the service starts (see docs/status/deploy-guide.md).
+ReadWritePaths=/var/www/anyone-status
+
+# Sandboxing: the rest of the filesystem is read-only, /home is hidden, and only
+# IP and Unix sockets are allowed.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

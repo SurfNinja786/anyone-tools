@@ -1,0 +1,11 @@
+# anyone-status: append to /etc/anon/anonrc, then: systemctl restart anon
+# Client only, plus one hidden service. Do NOT add an ORPort or any exit settings:
+# this machine must not run a relay or an exit.
+
+# Local SOCKS client the checker uses to reach .anyone sites. Localhost only.
+SocksPort 127.0.0.1:9050
+
+# The status page's own hidden service. anon forwards port 80 to nginx on 127.0.0.1:8090.
+# The keys in this directory ARE the .anyone address: back them up.
+HiddenServiceDir /var/lib/anon/status/
+HiddenServicePort 80 127.0.0.1:8090
