@@ -3,7 +3,7 @@ import type { LogLevel } from "@anyone-tools/common";
 import { STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
 import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type AlertsConfig } from "../src/state";
 import { ExecError } from "../src/sys";
-import { TIMEOUTS } from "../src/system/timeouts";
+import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN } from "../src/system/timeouts";
 import {
   ALERT_MIN_INTERVAL_MS,
   NETWORK_STREAK_LIMIT,
@@ -11,6 +11,7 @@ import {
   RECHECK_DELAY_MS,
   RESTART_UNITS,
   runWatchdog,
+  WATCHDOG_LOCK_WAIT_MS,
   withWatchdogLock,
   type NetworkVerdict,
   type ProbeResult,
@@ -449,4 +450,8 @@ describe("alert settings re-read before alerting (M2)", () => {
     };
     expect((await runWatchdog(w.deps, st())).result.outcome).toBe("up");
   });
+});
+
+test("setup and uninstall wait for a running check longer than the unit can run (B11)", () => {
+  expect(WATCHDOG_LOCK_WAIT_MS).toBe((WATCHDOG_TIMEOUT_START_MIN + 1) * 60_000);
 });

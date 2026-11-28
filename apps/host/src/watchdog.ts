@@ -255,8 +255,8 @@ export async function withWatchdogLock<T>(sys: Sys, log: (level: LogLevel, msg: 
   }
 }
 
-/** Longer than any watchdog run can last (the unit's TimeoutStartSec). */
-export const WATCHDOG_LOCK_WAIT_MS = WATCHDOG_TIMEOUT_START_MIN * 60_000;
+/** Longer than any watchdog run can last: the unit's TimeoutStartSec, plus a minute for the kill. */
+export const WATCHDOG_LOCK_WAIT_MS = (WATCHDOG_TIMEOUT_START_MIN + 1) * 60_000;
 
 /**
  * For setup and uninstall: runs `fn` holding WATCHDOG_LOCK, so no watchdog run restarts anon or

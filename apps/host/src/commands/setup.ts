@@ -3,17 +3,18 @@ import { posix } from "node:path";
 import { DEFAULT_ALERT_SERVER } from "../alerts";
 import { confirm, describeError, UsageError, type Command, type ParsedArgs } from "../cli";
 import type { Ctx } from "../context";
+import { withHostLock } from "../locks";
 import { unsInstructions } from "../name/uns";
-import { PATHS } from "../paths";
+import { PATHS, STATE_LOCK } from "../paths";
 import { Rollback } from "../rollback";
 import { TEMPLATE_NAMES, writeTemplate, type TemplateName } from "../site/templates";
-import { loadState, updateState, type HostState } from "../state";
+import { loadState, RESTART_BACKOFF_INITIAL_MS, updateState, type HostState } from "../state";
 import { readTextIfExists, run } from "../sys";
-import { applyAnonrc, restoreAnonrc } from "../system/anonrc";
+import { applyAnonrc, blockPort, hasBlock, removeBlock, restoreAnonrc, unapplyAnonrc } from "../system/anonrc";
 import { checkAnonVersion, detect } from "../system/detect";
-import { choosePort, defaultSiteEnabled, installNginxSite, undoNginx } from "../system/nginx";
+import { choosePort, defaultSiteEnabled, existingSitePort, foreignNginxSite, installNginxSite, undoNginx } from "../system/nginx";
 import { ANON_KEY_SHA256, ANON_TERMS_URL, ensureAnonRepo, installPackages, preseedTerms } from "../system/packages";
-import { ANON_UNIT, installWatchdog, removeWatchdog, restartUnit } from "../system/systemd";
+import { ANON_UNIT, foreignWatchdogUnits, installWatchdog, removeWatchdog, restartUnit, stopUnit, tryRestartUnit } from "../system/systemd";
 import { TIMEOUTS } from "../system/timeouts";
 import { VERSION } from "../version";
 import { holdWatchdogLock } from "../watchdog";
@@ -126,46 +127,108 @@ export interface SetupOptions {
 }
 
 /**
- * Configures anon, nginx, the hidden service, the watchdog and the state, holding WATCHDOG_LOCK
- * so no watchdog run restarts anon or nginx meanwhile. Returns the saved state, or null after a
- * failure (rolled back and reported).
+ * Undo for a setup that never finished (B1): whatever an earlier, interrupted run left is ours to
+ * remove too, so this removes our block rather than restoring a "previous" file that may already
+ * hold it. An anonrc that is nothing but our block was created by us: it goes, and anon is stopped,
+ * so anon-generator does not start it again at boot (B9). Otherwise anon is restarted when this run
+ * restarted it, or try-restarted (only if running) in case an interrupted run did.
  */
-async function configure(ctx: Ctx, args: ParsedArgs, before: HostState, step: (s: string) => void): Promise<HostState | null> {
+async function removeOurAnonBlock(ctx: Ctx, restartedThisRun: boolean): Promise<void> {
+  const text = await readTextIfExists(ctx.sys, PATHS.anonrc);
+  if (text === null || !hasBlock(text)) return;
+  if (removeBlock(text) === "") {
+    await ctx.sys.rm(PATHS.anonrc);
+    await stopUnit(ctx.sys, ANON_UNIT);
+    return;
+  }
+  await unapplyAnonrc(ctx.sys);
+  await (restartedThisRun ? restartUnit(ctx.sys, ANON_UNIT) : tryRestartUnit(ctx.sys, ANON_UNIT));
+}
+
+/**
+ * Configures anon, nginx, the hidden service, the watchdog and the state, holding WATCHDOG_LOCK
+ * so no watchdog run restarts anon or nginx meanwhile. Asks nothing (B3): `disableDefault` was
+ * answered before. Returns the saved state, or null after a failure (rolled back and reported).
+ *
+ * Never rolled back: the packages, `systemctl enable anon`, and the hidden-service keys anon
+ * creates. The keys ARE the address: a re-run (or a later setup) reuses them and gets the same
+ * address, and deleting them is uninstall's job, after two confirmations.
+ */
+async function configure(
+  ctx: Ctx,
+  before: HostState,
+  disableDefault: boolean,
+  step: (s: string) => void,
+): Promise<HostState | null> {
+  const { sys } = ctx;
   const rb = new Rollback();
+  /** setup never finished: an interrupted run may have left any of the steps below behind. */
+  const unfinished = before.address === null;
+  const stateExisted = await sys.exists(PATHS.stateFile);
+  const timerExisted = await sys.exists(PATHS.watchdogTimer);
+  let restartedAnon = false;
+
+  /** Turns the stock default site back on and clears the flag (or drops a state file this run created). */
+  const restoreDefaultSite = async () => {
+    if ((await sys.exists(PATHS.nginxDefaultAvailable)) && !(await sys.exists(PATHS.nginxDefaultEnabled))) {
+      await sys.symlink(PATHS.nginxDefaultAvailable, PATHS.nginxDefaultEnabled);
+    }
+    if (stateExisted) await updateState(sys, (f) => ({ ...f, disabledDefaultSite: false }));
+    else await withHostLock(sys, STATE_LOCK, () => sys.rm(PATHS.stateFile));
+  };
+
   try {
     step("3/6 Configuring anon and nginx");
-    const port = await choosePort(before.port, (p) => ctx.net.tcpReachable("127.0.0.1", p, 500));
-    const anon = await applyAnonrc(ctx.sys, port);
+    if (unfinished && timerExisted && (await foreignWatchdogUnits(sys)).length === 0) rb.add("watchdog timer", () => removeWatchdog(sys));
+    if (unfinished && before.disabledDefaultSite) rb.add("nginx default site", restoreDefaultSite);
+    // An interrupted run's port (in our anonrc block or nginx site) before probing: our own nginx holds it.
+    const leftover = blockPort((await readTextIfExists(sys, PATHS.anonrc)) ?? "") ?? (await existingSitePort(sys));
+    const port = await choosePort(before.port ?? leftover, (p) => ctx.net.tcpReachable("127.0.0.1", p, 500));
+
+    if (unfinished) rb.add("anon config", () => removeOurAnonBlock(ctx, restartedAnon));
+    const anon = await applyAnonrc(sys, port);
     for (const w of anon.warnings) ctx.io.out(`    Note: ${w}`);
-    if (anon.changed) {
+    if (!unfinished && anon.changed) {
       rb.add("anon config", async () => {
-        await restoreAnonrc(ctx.sys, anon.previous);
-        await restartUnit(ctx.sys, ANON_UNIT); // so the running anon drops our hidden service
+        await restoreAnonrc(sys, anon.previous);
+        if (anon.previous === null) await stopUnit(sys, ANON_UNIT);
+        else if (restartedAnon) await restartUnit(sys, ANON_UNIT); // so the running anon drops our changed hidden service
       });
     }
-    let disableDefault = false;
-    if (await defaultSiteEnabled(ctx.sys)) {
-      ctx.io.out("    nginx's default welcome page listens publicly on port 80. Your .anyone site does not need it.");
-      disableDefault = await confirm(ctx.io, "    Turn off nginx's default site?", { yes: args.yes });
+
+    if (unfinished && (await foreignNginxSite(sys)) === null) {
+      rb.add("nginx site", () => undoNginx(sys, { previousConfig: null, createdLink: true, disabledDefault: false }));
     }
-    const ng = await installNginxSite(ctx.sys, port, { disableDefault });
-    rb.add("nginx site", () => undoNginx(ctx.sys, ng));
+    const ng = await installNginxSite(sys, port, {
+      disableDefault,
+      // B2: recorded before the link goes, so a run killed right after still knows to restore it.
+      beforeDisableDefault: async () => {
+        await updateState(sys, (f) => ({ ...f, disabledDefaultSite: true }));
+        rb.add("nginx default site", restoreDefaultSite);
+      },
+    });
+    if (!unfinished) rb.add("nginx site", () => undoNginx(sys, ng));
 
     step("4/6 Starting anon and creating your .anyone address");
-    await run(ctx.sys, "systemctl", ["enable", "anon"], { timeoutMs: TIMEOUTS.systemctlChange });
-    await restartUnit(ctx.sys, ANON_UNIT);
+    await run(sys, "systemctl", ["enable", "anon"], { timeoutMs: TIMEOUTS.systemctlChange });
+    restartedAnon = true; // set first: a restart that times out may still have happened
+    await restartUnit(sys, ANON_UNIT);
     const address = await waitForHostname(ctx);
     ctx.io.out(`    Your address: ${address}`);
 
     step("5/6 Installing the watchdog (checks your site every 10 minutes)");
-    if (!(await ctx.sys.exists(PATHS.watchdogTimer))) rb.add("watchdog timer", () => removeWatchdog(ctx.sys)); // never one that was already there
-    await installWatchdog(ctx.sys);
+    if (!timerExisted) rb.add("watchdog timer", () => removeWatchdog(sys)); // never one that was already there
+    await installWatchdog(sys);
 
-    return await updateState(ctx.sys, (fresh) => ({
+    // B5: the backoff starts now, so the first watchdog runs do not restart a site that is still publishing.
+    const now = sys.now();
+    return await updateState(sys, (fresh) => ({
       ...fresh,
       port,
       address,
       disabledDefaultSite: fresh.disabledDefaultSite || ng.disabledDefault,
+      lastRestartAt: now,
+      restartBackoffMs: RESTART_BACKOFF_INITIAL_MS,
     }));
   } catch (e) {
     ctx.io.err(`Setup failed: ${describeError(e)}`);
@@ -212,11 +275,18 @@ export function makeSetupCommand(opts: SetupOptions = { anonKeySha256: ANON_KEY_
     await installPackages(ctx.sys, { sleep: ctx.sleep });
     ctx.io.out(`    anon ${await checkAnonVersion(ctx.sys)}`);
 
+    // B3: the last question before any change to anon or nginx, and before the watchdog lock.
+    let disableDefault = false;
+    if (await defaultSiteEnabled(ctx.sys)) {
+      ctx.io.out("    nginx's default welcome page listens publicly on port 80. Your .anyone site does not need it.");
+      disableDefault = await confirm(ctx.io, "    Turn off nginx's default site?", { yes: args.yes });
+    }
+
     // ---- configuration (rolled back on failure), with no watchdog run in between ----
     const state = await holdWatchdogLock(
       ctx.sys,
       () => ctx.io.out("    Waiting for a watchdog check in progress to finish (at most a few minutes)..."),
-      () => configure(ctx, args, before, step),
+      () => configure(ctx, before, disableDefault, step),
     );
     if (!state) return 1;
     const address = state.address!;
@@ -238,7 +308,12 @@ export function makeSetupCommand(opts: SetupOptions = { anonKeySha256: ANON_KEY_
     } else if (ctx.io.interactive && !args.yes) {
       ctx.io.out("");
       ctx.io.out("Optional: get a phone alert (through ntfy) if your site stays down.");
-      await enableAlerts(ctx, DEFAULT_ALERT_SERVER, false);
+      try {
+        await enableAlerts(ctx, DEFAULT_ALERT_SERVER, false);
+      } catch (e) {
+        ctx.io.err(`Turning alerts on did not work: ${describeError(e)}`);
+        ctx.io.err("Try again later with: sudo anyone-host alerts on");
+      }
     } else {
       ctx.io.out("Alerts are off. Turn them on later with: sudo anyone-host alerts on");
     }

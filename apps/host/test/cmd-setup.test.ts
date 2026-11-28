@@ -3,8 +3,9 @@ import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { parseArgs } from "../src/cli";
 import { makeSetupCommand, PRIVACY_NOTE, TMUX_HINT } from "../src/commands/setup";
 import { sha256Hex } from "../src/hash";
-import { PATHS, RUN_DIR, STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
-import { defaultState, loadState, saveState } from "../src/state";
+import { uninstallCommand } from "../src/commands/uninstall";
+import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
+import { defaultState, loadState, RESTART_BACKOFF_INITIAL_MS, saveState } from "../src/state";
 import { anonrcBlock, VERIFY_ARGS } from "../src/system/anonrc";
 import { ANON_KEY_URL } from "../src/system/packages";
 import { watchdogTimerUnit } from "../src/system/systemd";
@@ -20,11 +21,19 @@ const NOBLE = 'PRETTY_NAME="Ubuntu 24.04.1 LTS"\nVERSION_CODENAME=noble\nID=ubun
 const ALERTS_ON = { enabled: true, server: "https://ntfy.sh", topic: "abcdefghijklmnopqrstuvwx" };
 
 /** A fresh Ubuntu machine. apt-get install creates the stock anonrc and nginx's default site; restarting anon creates the hostname file. */
-function machine(opts: { anonrc?: string; createsHostname?: boolean; nginxTest?: number; osRelease?: string; failTimer?: boolean } = {}) {
+interface MachineOpts {
+  /** null: apt-get install creates no anonrc. */
+  anonrc?: string | null;
+  createsHostname?: boolean;
+  nginxTest?: number;
+  osRelease?: string;
+  failTimer?: boolean;
+}
+function machine(opts: MachineOpts = {}) {
   const sys = new FakeSys().seedFile(PATHS.osRelease, opts.osRelease ?? NOBLE);
   sys.onExec((cmd, args) => {
     if (cmd === "apt-get" && args.includes("install")) {
-      sys.seedFile(PATHS.anonrc, opts.anonrc ?? STOCK_ANONRC);
+      if (opts.anonrc !== null && !sys.node(PATHS.anonrc)) sys.seedFile(PATHS.anonrc, opts.anonrc ?? STOCK_ANONRC);
       sys.seedFile(PATHS.nginxDefaultAvailable, "server { listen 80 default_server; }\n");
       if (!sys.node(PATHS.nginxDefaultEnabled)) sys.seedLink(PATHS.nginxDefaultEnabled, PATHS.nginxDefaultAvailable);
     }
@@ -170,14 +179,14 @@ describe("setup", () => {
     const t = makeCtx({ sys, net: keyNet() });
     expect(await setup(t.ctx, yes)).toBe(1);
     expect(sys.text(PATHS.anonrc)).toBe(STOCK_ANONRC);
-    expect(sys.commands().at(-1)).toBe("systemctl restart anon@default"); // drops our hidden service
+    expect(sys.commands().at(-1)).toBe("systemctl try-restart anon@default"); // drops our hidden service if anon runs
     expect(await sys.exists(PATHS.nginxSiteAvailable)).toBe(false);
     expect(await sys.readlink(PATHS.nginxDefaultEnabled)).toBe(PATHS.nginxDefaultAvailable);
     expect(await sys.exists(PATHS.watchdogTimer)).toBe(false);
     expect(await sys.exists(PATHS.stateFile)).toBe(false);
     const err = t.err.join("\n");
     expect(err).toContain("nginx rejected");
-    expect(err).toContain("Rolled back: anon config");
+    expect(err).toContain("Rolled back: nginx default site, nginx site, anon config");
     expect(err).toContain("Running setup again is safe");
     expect(await sys.exists(WATCHDOG_LOCK)).toBe(false);
   });
@@ -187,7 +196,8 @@ describe("setup", () => {
     const t = makeCtx({ sys, net: keyNet() });
     expect(await setup(t.ctx, yes)).toBe(1);
     expect(t.err.join("\n")).toContain("journalctl -u anon@default");
-    expect(t.err.join("\n")).toContain("Rolled back: nginx site, anon config");
+    expect(t.err.join("\n")).toContain("Rolled back: nginx default site, nginx site, anon config");
+    expect(sys.commands().at(-1)).toBe("systemctl restart anon@default"); // this run restarted anon: restart it again without our block
     expect(sys.text(PATHS.anonrc)).toBe(STOCK_ANONRC);
     expect(await sys.exists(PATHS.nginxSiteAvailable)).toBe(false);
   });
@@ -197,7 +207,9 @@ describe("setup", () => {
     expect(await setup(makeCtx({ sys: fresh, net: keyNet() }).ctx, yes)).toBe(1);
     expect(await fresh.exists(PATHS.watchdogTimer)).toBe(false); // ours: removed
 
+    // A finished setup's watchdog (an unfinished setup's leftovers are its own: B1, below).
     const sys = machine({ failTimer: true }).seedFile(PATHS.watchdogTimer, watchdogTimerUnit());
+    await saveState(sys, { ...defaultState(), port: 8091, address: ADDRESS });
     const t = makeCtx({ sys, net: keyNet() });
     expect(await setup(t.ctx, yes)).toBe(1);
     expect(await sys.exists(PATHS.watchdogTimer)).toBe(true);
@@ -255,5 +267,149 @@ describe("setup", () => {
     const t = makeCtx({ sys, net: keyNet(), anyone: { probe: async () => ({ up: false, detail: "timeout" }) } });
     expect(await setup(t.ctx, yes)).toBe(0);
     expect(t.out.join("\n")).toContain("Not reachable yet after 5 minutes");
+  });
+});
+
+/** Makes the first matching exec hang forever, as if the process were killed there. Resolves when reached. */
+function hangAtExec(sys: FakeSys, match: (cmd: string, args: string[]) => boolean): Promise<void> {
+  return new Promise((reached) => {
+    const exec = sys.exec.bind(sys);
+    sys.exec = (cmd, args, o) => {
+      if (match(cmd, args)) {
+        sys.exec = exec;
+        reached();
+        return new Promise(() => {});
+      }
+      return exec(cmd, args, o);
+    };
+  });
+}
+/** As above, for the rename that saves the finished state (the address in it). */
+function hangAtFinalSave(sys: FakeSys): Promise<void> {
+  return new Promise((reached) => {
+    const rename = sys.rename.bind(sys);
+    sys.rename = (from, to) => {
+      if (to === PATHS.stateFile && sys.text(from).includes(ADDRESS)) {
+        sys.rename = rename;
+        reached();
+        return new Promise(() => {});
+      }
+      return rename(from, to);
+    };
+  });
+}
+/** A killed process's locks are stale (its pid is dead): realSys takes them over; FakeSys needs them removed. */
+function killed(sys: FakeSys) {
+  for (const l of [WATCHDOG_LOCK, STATE_LOCK, PUBLISH_LOCK]) sys.nodes.delete(l);
+}
+
+describe("interrupted setup converges on a re-run (Phase 5b review, B1)", () => {
+  let verifies = 0;
+  const points: [string, (sys: FakeSys) => Promise<void>][] = [
+    ["after anonrc", (sys) => ((verifies = 0), hangAtExec(sys, (c, a) => c === PATHS.anonBin && a.includes("--verify-config") && ++verifies === 2))],
+    ["after nginx", (sys) => hangAtExec(sys, (c, a) => c === "systemctl" && a[0] === "enable" && a[1] === "anon")],
+    ["after the watchdog", (sys) => hangAtFinalSave(sys)],
+  ];
+  for (const [name, interrupt] of points) {
+    test(`${name}: a re-run that succeeds keeps port 8091 and one block`, async () => {
+      const sys = machine();
+      const reached = interrupt(sys);
+      void setup(makeCtx({ sys, net: keyNet() }).ctx, yes);
+      await reached;
+      killed(sys);
+      const t = makeCtx({ sys, net: keyNet([8091]) }); // our own leftover nginx site holds 8091 now
+      expect(await setup(t.ctx, yes)).toBe(0);
+      expect(sys.text(PATHS.anonrc)).toBe(`${STOCK_ANONRC}\n${anonrcBlock(8091)}`);
+      expect(await loadState(sys)).toMatchObject({ port: 8091, address: ADDRESS, disabledDefaultSite: true });
+      expect(sys.text(PATHS.nginxSiteAvailable)).toContain("listen 127.0.0.1:8091;");
+    });
+
+    test(`${name}: a re-run that fails rolls everything back`, async () => {
+      const opts: MachineOpts = {};
+      const sys = machine(opts);
+      const reached = interrupt(sys);
+      void setup(makeCtx({ sys, net: keyNet() }).ctx, yes);
+      await reached;
+      killed(sys);
+      opts.nginxTest = 1;
+      const t = makeCtx({ sys, net: keyNet([8091]) });
+      expect(await setup(t.ctx, yes)).toBe(1);
+      expect(sys.text(PATHS.anonrc)).toBe(STOCK_ANONRC);
+      expect(await sys.exists(PATHS.nginxSiteAvailable)).toBe(false);
+      expect(await sys.exists(PATHS.nginxSiteEnabled)).toBe(false);
+      expect(await sys.readlink(PATHS.nginxDefaultEnabled)).toBe(PATHS.nginxDefaultAvailable);
+      expect(await sys.exists(PATHS.watchdogTimer)).toBe(false);
+      const s = await loadState(sys);
+      expect(s.address).toBeNull();
+      expect(s.disabledDefaultSite).toBe(false);
+      expect(await sys.exists(WATCHDOG_LOCK)).toBe(false);
+    });
+  }
+});
+
+describe("Phase 5b review: default site, prompts, backoff, no anonrc, alerts", () => {
+  test("B2: the flag is saved before the default site goes; uninstall after an interruption turns it back on", async () => {
+    const sys = machine();
+    const reached = hangAtExec(sys, (c, a) => c === "nginx" && a[0] === "-t");
+    void setup(makeCtx({ sys, net: keyNet() }).ctx, yes);
+    await reached;
+    killed(sys);
+    expect(await sys.exists(PATHS.nginxDefaultEnabled)).toBe(false);
+    expect((await loadState(sys)).disabledDefaultSite).toBe(true);
+    expect(await uninstallCommand(makeCtx({ sys }).ctx, parseArgs(["uninstall", "--yes"]))).toBe(0);
+    expect(await sys.readlink(PATHS.nginxDefaultEnabled)).toBe(PATHS.nginxDefaultAvailable);
+    expect(sys.text(PATHS.anonrc)).toBe(STOCK_ANONRC);
+  });
+
+  test("B3: every prompt comes before the watchdog lock and before any change to anon or nginx", async () => {
+    const sys = machine();
+    const t = makeCtx({ sys, net: keyNet(), interactive: true, answers: ["y", "y", "y", "1", "", "n"] });
+    const atPrompt: { q: string; lock: boolean; anonrcChanged: boolean; nginx: boolean }[] = [];
+    const prompt = t.ctx.io.prompt;
+    t.ctx.io.prompt = async (q) => {
+      atPrompt.push({
+        q,
+        lock: sys.nodes.has(WATCHDOG_LOCK),
+        anonrcChanged: sys.node(PATHS.anonrc) !== undefined && sys.text(PATHS.anonrc).includes("BEGIN anyone-host"),
+        nginx: sys.nodes.has(PATHS.nginxSiteAvailable),
+      });
+      return prompt(q);
+    };
+    expect(await setup(t.ctx, parseArgs(["setup"]))).toBe(0);
+    expect(atPrompt.every((p) => !p.lock)).toBe(true);
+    const def = atPrompt.find((p) => p.q.includes("default site"))!;
+    expect(def).toMatchObject({ anonrcChanged: false, nginx: false });
+  });
+
+  test("B5: setup starts the restart backoff, so the first watchdog runs do not restart a site still publishing", async () => {
+    const sys = machine();
+    expect(await setup(makeCtx({ sys, net: keyNet() }).ctx, yes)).toBe(0);
+    expect(await loadState(sys)).toMatchObject({ lastRestartAt: sys.now(), restartBackoffMs: RESTART_BACKOFF_INITIAL_MS });
+  });
+
+  test("B9: no anonrc before setup: ours is the whole file; a rollback removes it and stops anon", async () => {
+    const ok = machine({ anonrc: null });
+    expect(await setup(makeCtx({ sys: ok, net: keyNet() }).ctx, yes)).toBe(0);
+    expect(ok.text(PATHS.anonrc)).toBe(anonrcBlock(8091));
+
+    const sys = machine({ anonrc: null, nginxTest: 1 });
+    expect(await setup(makeCtx({ sys, net: keyNet() }).ctx, yes)).toBe(1);
+    expect(await sys.exists(PATHS.anonrc)).toBe(false);
+    expect(sys.commands().at(-1)).toBe("systemctl stop anon@default");
+    expect(sys.commands()).not.toContain("systemctl restart anon@default");
+  });
+
+  test("B10: a failure while turning alerts on still prints the address, the UNS steps and the backup reminder", async () => {
+    const sys = machine();
+    const t = makeCtx({ sys, net: keyNet(), interactive: true, answers: ["y", "y", "y", "1", "", "y"] });
+    t.ctx.random = () => {
+      throw new Error("no entropy");
+    };
+    expect(await setup(t.ctx, parseArgs(["setup"]))).toBe(0);
+    expect(t.err.join("\n")).toContain("Turning alerts on did not work: no entropy");
+    const out = t.out.join("\n");
+    expect(out).toContain(`http://${ADDRESS}`);
+    expect(out).toContain("token.ANYONE.ANYONE.ANYONE.address");
+    expect(out).toContain("backup-keys");
   });
 });
