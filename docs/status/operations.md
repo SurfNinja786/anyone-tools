@@ -15,11 +15,14 @@ The checker is a systemd service called `anyone-status`. systemd starts it at bo
 | Watch the log live | `journalctl -u anyone-status -f` (Ctrl+C to stop watching) |
 | Log for the last hour | `journalctl -u anyone-status --since "1 hour ago"` |
 | Only warnings and errors | `journalctl -u anyone-status -p warning` |
-| Same, by text (works on any log copy) | `journalctl -u anyone-status \| grep -E ' (WARN\|ERROR) '` |
 
 The checker depends on the Anyone client. If anything looks wrong, check it too: `systemctl status anon@default`, `journalctl -u anon@default` and anon's own log at `/var/log/anon/notices.log` (`tail -f /var/log/anon/notices.log`). anon's real service is `anon@default`; plain `anon` is only a wrapper that always says active. Restarting with `systemctl restart anon` is fine, since it restarts the real service too.
 
-The `-p warning` filter works because the checker marks each line's priority for the journal when it runs under systemd. If you ever read a saved copy of the log, or the filter seems to miss lines, the `grep` version finds the same `WARN` and `ERROR` lines by their text.
+The `-p warning` filter works because the checker marks each line's priority for the journal when it runs under systemd. If you ever read a saved copy of the log, or the filter seems to miss lines, this finds the same `WARN` and `ERROR` lines by their text:
+
+```bash
+journalctl -u anyone-status | grep -E ' (WARN|ERROR) '
+```
 
 ## The Anyone client's config
 
