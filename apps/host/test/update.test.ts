@@ -327,11 +327,28 @@ describe("runUpdate: stale temp files (M10)", () => {
     const now = sys.now();
     const uuid = "0f0e0d0c-0b0a-4908-8706-050403020100";
     const old = `/usr/local/bin/.anyone-host.${now - STALE_TEMP_MS - 1}.${uuid}.new`;
-    const fresh = `/usr/local/bin/.anyone-host.${now - 5 * 60_000}.${uuid}.new`;
+    const fresh = `/usr/local/bin/.anyone-host.${now - 50 * 60_000}.${uuid}.new`;
     sys.seedFile(old, "x", 0o755).seedFile(fresh, "y", 0o755).seedFile("/usr/local/bin/other-tool", "z", 0o755);
     expect(await runUpdate({ sys, net: releaseNet({ tag: "v0.1.0" }), confirm: yes, out: quiet, ...base })).toBe("current");
     expect(await sys.exists(old)).toBe(false);
     expect(await sys.exists(fresh)).toBe(true);
     expect(await sys.exists("/usr/local/bin/other-tool")).toBe(true);
+  });
+
+  test("an hour, longer than the 15 min download plus the confirm prompt", () => {
+    expect(STALE_TEMP_MS).toBe(60 * 60_000);
+    expect(STALE_TEMP_MS).toBeGreaterThan(DOWNLOAD_BINARY_TIMEOUT_MS);
+  });
+
+  test("a temp file dated more than an hour in the future (a clock that stepped back) is removed too", async () => {
+    const sys = updateSys();
+    const now = sys.now();
+    const uuid = "0f0e0d0c-0b0a-4908-8706-050403020100";
+    const future = `/usr/local/bin/.anyone-host.${now + STALE_TEMP_MS + 1}.${uuid}.new`;
+    const nearFuture = `/usr/local/bin/.anyone-host.${now + 60_000}.${uuid}.new`;
+    sys.seedFile(future, "x", 0o755).seedFile(nearFuture, "y", 0o755);
+    await runUpdate({ sys, net: releaseNet({ tag: "v0.1.0" }), confirm: yes, out: quiet, ...base });
+    expect(await sys.exists(future)).toBe(false);
+    expect(await sys.exists(nearFuture)).toBe(true);
   });
 });

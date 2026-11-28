@@ -110,8 +110,11 @@ const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 /** The binary is streamed to disk; a slow VPS link gets 15 minutes. */
 export const DOWNLOAD_BINARY_TIMEOUT_MS = 15 * 60_000;
 export const MAX_BINARY_BYTES = 200 * 1024 * 1024;
-/** Temp binaries older than this are left over from an interrupted update and are removed. */
-export const STALE_TEMP_MS = 10 * 60_000;
+/**
+ * Temp binaries older than this are left over from an interrupted update and are removed. An hour
+ * is longer than a running update can hold one: the 15 min download plus the confirm prompt.
+ */
+export const STALE_TEMP_MS = 60 * 60_000;
 const TEMP_NAME = /^\.anyone-host\.(\d{1,16})\.[0-9a-f-]{36}\.new$/;
 /** SHA256SUMS.sig is the raw 64-byte Ed25519 signature over the exact bytes of SHA256SUMS. */
 export const SIGNATURE_ASSET = "SHA256SUMS.sig";
@@ -124,7 +127,10 @@ async function download(net: Net, url: string, maxBytes: number): Promise<Uint8A
   return r.body;
 }
 
-/** Removes `.anyone-host.<ms>.<uuid>.new` files in `dir` older than STALE_TEMP_MS. */
+/**
+ * Removes `.anyone-host.<ms>.<uuid>.new` files in `dir` older than STALE_TEMP_MS, or dated more
+ * than STALE_TEMP_MS in the future (written before the clock stepped back).
+ */
 async function removeStaleTemps(sys: Sys, dir: string): Promise<void> {
   let names: string[];
   try {
@@ -136,7 +142,9 @@ async function removeStaleTemps(sys: Sys, dir: string): Promise<void> {
   const now = sys.now();
   for (const name of names) {
     const m = TEMP_NAME.exec(name);
-    if (m && now - Number(m[1]) >= STALE_TEMP_MS) await sys.rm(posix.join(dir, name));
+    if (!m) continue;
+    const ts = Number(m[1]);
+    if (now - ts >= STALE_TEMP_MS || ts > now + STALE_TEMP_MS) await sys.rm(posix.join(dir, name));
   }
 }
 
