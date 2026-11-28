@@ -76,7 +76,23 @@ describe("installWatchdog / removeWatchdog", () => {
     await removeWatchdog(sys);
     expect(await sys.exists(PATHS.watchdogService)).toBe(false);
     expect(await sys.exists(PATHS.watchdogTimer)).toBe(false);
-    expect(sys.commands().slice(-2)).toEqual(["systemctl disable --now anyone-host-watchdog.timer", "systemctl daemon-reload"]);
+    expect(sys.commands().slice(-3)).toEqual([
+      "systemctl disable --now anyone-host-watchdog.timer",
+      "systemctl stop anyone-host-watchdog.service",
+      "systemctl daemon-reload",
+    ]);
+  });
+  test("remove also stops a watchdog run in progress, with the systemctlChange deadline; non-zero is fine", async () => {
+    const sys = new FakeSys().onExec((_c, args) => (args[0] === "stop" ? { code: 5, stdout: "", stderr: "not loaded" } : undefined));
+    await removeWatchdog(sys);
+    const stop = sys.calls.find((c) => c.args.join(" ") === "stop anyone-host-watchdog.service");
+    expect(stop?.opts?.timeoutMs).toBe(60_000);
+  });
+  test("a stop that times out is a failure and leaves the units", async () => {
+    const sys = new FakeSys().onExec((_c, args) => (args[0] === "stop" ? { code: 124, stdout: "", stderr: "", timedOut: true } : undefined));
+    await installWatchdog(sys);
+    await expect(removeWatchdog(sys)).rejects.toThrow(/stop anyone-host-watchdog.service timed out/);
+    expect(await sys.exists(PATHS.watchdogService)).toBe(true);
   });
   test("a disable that times out is a failure and leaves the units, so a re-run can finish", async () => {
     const sys = new FakeSys().onExec((_c, args) => (args[0] === "disable" ? { code: 124, stdout: "", stderr: "", timedOut: true } : undefined));

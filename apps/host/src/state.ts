@@ -189,3 +189,21 @@ export async function updateState(
     return next;
   });
 }
+
+/**
+ * updateState for a run that must not create the state (the watchdog): under STATE_LOCK, a
+ * missing state file means anyone-host was uninstalled meanwhile, so nothing is written and the
+ * result is null.
+ */
+export async function updateStateIfExists(
+  sys: Sys,
+  change: (state: HostState) => HostState | Promise<HostState>,
+  path: string = PATHS.stateFile,
+): Promise<HostState | null> {
+  return withHostLock(sys, STATE_LOCK, async () => {
+    if (!(await sys.exists(path))) return null;
+    const next = await change(await loadState(sys, path));
+    await saveState(sys, next, path);
+    return next;
+  });
+}

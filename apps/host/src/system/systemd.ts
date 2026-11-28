@@ -6,6 +6,7 @@ import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN } from "./timeouts";
 /** The real anon daemon. Plain anon.service is a oneshot wrapper that always reports active. */
 export const ANON_UNIT = "anon@default";
 export const WATCHDOG_TIMER = "anyone-host-watchdog.timer";
+export const WATCHDOG_SERVICE = "anyone-host-watchdog.service";
 
 export function watchdogServiceUnit(): string {
   return `# Managed by anyone-host.
@@ -74,10 +75,19 @@ export async function installWatchdog(sys: Sys): Promise<void> {
   await run(sys, "systemctl", ["enable", "--now", WATCHDOG_TIMER], { timeoutMs: TIMEOUTS.systemctlChange });
 }
 
-export async function removeWatchdog(sys: Sys): Promise<void> {
-  const args = ["disable", "--now", WATCHDOG_TIMER];
-  const r = await sys.exec("systemctl", args, { timeoutMs: TIMEOUTS.systemctlChange }); // non-zero is fine: already gone
+/** systemctl, where a non-zero exit is fine (the unit is already gone) but a timeout is not. */
+async function systemctlTolerant(sys: Sys, args: string[]): Promise<void> {
+  const r = await sys.exec("systemctl", args, { timeoutMs: TIMEOUTS.systemctlChange });
   if (r.timedOut) throw new ExecError(["systemctl", ...args].join(" "), r.code, r.stderr || r.stdout, true, TIMEOUTS.systemctlChange);
+}
+
+/**
+ * Disables and stops the timer, then stops a watchdog run that may be in progress (so it cannot
+ * restart anon or write state while uninstall removes them), then removes both units.
+ */
+export async function removeWatchdog(sys: Sys): Promise<void> {
+  await systemctlTolerant(sys, ["disable", "--now", WATCHDOG_TIMER]);
+  await systemctlTolerant(sys, ["stop", WATCHDOG_SERVICE]);
   await sys.rm(PATHS.watchdogTimer);
   await sys.rm(PATHS.watchdogService);
   await run(sys, "systemctl", ["daemon-reload"], { timeoutMs: TIMEOUTS.systemctlChange });

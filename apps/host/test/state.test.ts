@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK } from "../src/paths";
-import { defaultState, loadState, saveState, StateError, updateState, validateState, type HostState } from "../src/state";
+import { defaultState, loadState, saveState, StateError, updateState, updateStateIfExists, validateState, type HostState } from "../src/state";
 import { FakeSys } from "./helpers/fake-sys";
 
 const ADDRESS = LIVE_SIGNERS[0];
@@ -177,4 +177,24 @@ describe("loadState / saveState", () => {
     await updateState(sys, (s) => s);
     expect((await sys.stat(RUN_DIR))?.mode).toBe(0o700);
   });
+
+  test("updateStateIfExists does nothing and returns null when the state file is missing", async () => {
+    const sys = new FakeSys();
+    let called = false;
+    expect(await updateStateIfExists(sys, (s) => ((called = true), s))).toBeNull();
+    expect(called).toBe(false);
+    expect(await sys.exists(PATHS.stateFile)).toBe(false);
+    expect(await sys.exists(PATHS.stateDir)).toBe(false);
+    expect(await sys.exists(STATE_LOCK)).toBe(false);
+  });
+
+  test("updateStateIfExists updates an existing file under the lock", async () => {
+    const sys = new FakeSys();
+    await saveState(sys, defaultState());
+    const next = await updateStateIfExists(sys, (s) => ({ ...s, lastAlertAt: 7 }));
+    expect(next?.lastAlertAt).toBe(7);
+    expect((await loadState(sys)).lastAlertAt).toBe(7);
+    expect(await sys.exists(STATE_LOCK)).toBe(false);
+  });
 });
+
