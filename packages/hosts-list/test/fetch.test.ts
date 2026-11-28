@@ -37,4 +37,65 @@ describe("fetchVerifiedHostsList", () => {
     const err = await fetchVerifiedHostsList({ get, now }, [doc.signer]).catch((e) => e);
     expect(err.code).toBe("digest");
   });
+
+  describe("keeps the most serious error across signers", () => {
+    const mk = (seed: number, validUntil: string) =>
+      makeSignedDoc({
+        mappings: ["good.anyone c2ufao3nkeqk7mgdsferzbgtgpwsc36gzznyypqt46gyqz7bmd2aztqd.anyone"],
+        published: new Date("2026-11-26T00:00:00Z"),
+        validUntil: new Date(validUntil),
+        seed: new Uint8Array(32).fill(seed),
+      });
+    const a = mk(1, "2026-11-28T00:00:00Z");
+    const b = mk(2, "2026-11-27T06:00:00Z"); // expired at `now`
+    const aExpired = mk(1, "2026-11-27T06:00:00Z");
+    const bValid = mk(2, "2026-11-28T00:00:00Z");
+    const tamper = (t: string) => t.replace("good.anyone", "evil.anyone");
+    const pinned = [a.signer, b.signer];
+
+    const run = (bodies: Record<string, string>) =>
+      fetchVerifiedHostsList(
+        { get: async (host) => ({ status: 200, body: bodies[host]!, ms: 1 }), now },
+        pinned,
+      ).catch((e) => e);
+
+    test("tampered then expired: digest", async () => {
+      const err = await run({ [a.signer]: tamper(a.text), [b.signer]: b.text });
+      expect(err).toBeInstanceOf(HostsListError);
+      expect(err.code).toBe("digest");
+    });
+
+    test("expired then tampered: digest", async () => {
+      const err = await run({ [a.signer]: aExpired.text, [b.signer]: tamper(bValid.text) });
+      expect(err.code).toBe("digest");
+    });
+
+    test("parse outranks expired", async () => {
+      const err = await run({ [a.signer]: "garbage", [b.signer]: b.text });
+      expect(err.code).toBe("parse");
+    });
+
+    test("expired outranks a later fetch failure", async () => {
+      const err = await fetchVerifiedHostsList(
+        {
+          get: async (host) => {
+            if (host === a.signer) return { status: 200, body: aExpired.text, ms: 1 };
+            throw new Error("unreachable");
+          },
+          now,
+        },
+        pinned,
+      ).catch((e) => e);
+      expect(err.code).toBe("expired");
+    });
+  });
+
+  test("non-Error throws are stringified", async () => {
+    const get = async () => {
+      throw "socks said no";
+    };
+    const err = await fetchVerifiedHostsList({ get, now }, [doc.signer]).catch((e) => e);
+    expect(err.code).toBe("fetch");
+    expect(err.message).toContain("socks said no");
+  });
 });
