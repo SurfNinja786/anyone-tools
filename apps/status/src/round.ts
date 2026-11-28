@@ -1,0 +1,107 @@
+import { HostsListError, TAMPER_CODES, type HostEntry, type VerifiedHostsList } from "@anyone-tools/hosts-list";
+import { checkSites, type Probe } from "./checker";
+import type { CheckRow, StatusDb } from "./db";
+import { renderHtml, renderJson, type CheckerState, type PageModel } from "./render";
+import { computeStats, DAY_MS } from "./stats";
+
+export type LogLevel = "info" | "warn" | "error";
+
+export interface RoundDeps {
+  db: StatusDb;
+  socksReachable: () => Promise<boolean>;
+  fetchList: () => Promise<VerifiedHostsList>;
+  probe: Probe;
+  now: () => number;
+  concurrency: number;
+  log: (level: LogLevel, msg: string) => void;
+  write: (name: string, content: string) => Promise<void>;
+}
+
+interface StoredList {
+  published: number;
+  validUntil: number;
+  entries: HostEntry[];
+}
+
+const META_LIST = "last_good_list";
+const META_OFFLINE = "offline_since";
+
+function loadLastGood(db: StatusDb): StoredList | null {
+  const raw = db.getMeta(META_LIST);
+  return raw ? (JSON.parse(raw) as StoredList) : null;
+}
+
+export function buildModel(db: StatusDb, now: number, state: CheckerState): PageModel {
+  const checks = db.checksSince(now - 7 * DAY_MS);
+  const offline = db.getMeta(META_OFFLINE);
+  const last = loadLastGood(db);
+  const byDomain = new Map<string, CheckRow[]>();
+  for (const c of checks) {
+    const a = byDomain.get(c.domain);
+    if (a) a.push(c);
+    else byDomain.set(c.domain, [c]);
+  }
+  return {
+    generatedAt: now,
+    listPublished: last?.published ?? null,
+    checkerState: state,
+    offlineSince: offline ? Number(offline) : null,
+    sites: db.sites().map((s) => ({
+      domain: s.domain,
+      address: s.address,
+      removed: s.removed,
+      stats: computeStats(byDomain.get(s.domain) ?? [], now),
+    })),
+  };
+}
+
+async function publish(d: RoundDeps, now: number, state: CheckerState): Promise<PageModel> {
+  const model = buildModel(d.db, now, state);
+  await d.write("status.json", renderJson(model));
+  await d.write("index.html", renderHtml(model));
+  return model;
+}
+
+export async function runRound(d: RoundDeps): Promise<PageModel> {
+  const now = d.now();
+
+  if (!(await d.socksReachable())) {
+    if (!d.db.getMeta(META_OFFLINE)) d.db.setMeta(META_OFFLINE, String(now));
+    d.log("warn", "anon SOCKS port unreachable; skipping round");
+    return publish(d, now, "offline");
+  }
+  d.db.deleteMeta(META_OFFLINE);
+
+  let entries: HostEntry[];
+  let state: CheckerState = "ok";
+  try {
+    const list = await d.fetchList();
+    const stored: StoredList = {
+      published: list.published.getTime(),
+      validUntil: list.validUntil.getTime(),
+      entries: list.entries,
+    };
+    d.db.setMeta(META_LIST, JSON.stringify(stored));
+    d.db.syncSites(list.entries, now);
+    if (list.dropped.length) {
+      const names = JSON.stringify(list.dropped.map((e) => e.domain)).slice(0, 500);
+      d.log("warn", `dropped malformed entries: ${names}`);
+    }
+    entries = list.entries;
+  } catch (e) {
+    const err = e instanceof HostsListError ? e : new HostsListError("fetch", String(e));
+    const tamper = TAMPER_CODES.includes(err.code);
+    d.log(tamper ? "error" : "warn", `hosts list rejected (${err.code}): ${err.message}`);
+    const last = loadLastGood(d.db);
+    if (!last || last.validUntil <= now) return publish(d, now, "no-list");
+    entries = last.entries;
+    state = "stale-list";
+  }
+
+  const rows = await checkSites(entries, d.probe, { concurrency: d.concurrency, now: d.now });
+  d.db.insertChecks(rows);
+  d.db.prune(now - 7 * DAY_MS);
+  d.db.setMeta("last_round_at", String(now));
+  d.log("info", `checked ${rows.length} sites: ${rows.filter((r) => r.up).length} up`);
+  return publish(d, now, state);
+}

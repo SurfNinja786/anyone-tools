@@ -1,0 +1,121 @@
+import { describe, expect, test } from "bun:test";
+import { HostsListError, type VerifiedHostsList } from "@anyone-tools/hosts-list";
+import { StatusDb } from "../src/db";
+import { runRound, type RoundDeps } from "../src/round";
+
+const T0 = Date.UTC(2026, 10, 27, 12, 0, 0);
+const list: VerifiedHostsList = {
+  published: new Date(T0 - 60_000),
+  validUntil: new Date(T0 + 86_400_000),
+  signer: "s.anyone",
+  entries: [
+    { domain: "up.anyone", address: "up-addr" },
+    { domain: "down.anyone", address: "down-addr" },
+  ],
+  dropped: [],
+};
+
+function deps(over: Partial<RoundDeps> = {}): RoundDeps & { files: Record<string, string>; logs: string[] } {
+  const files: Record<string, string> = {};
+  const logs: string[] = [];
+  return {
+    db: new StatusDb(":memory:"),
+    socksReachable: async () => true,
+    fetchList: async () => list,
+    probe: async (a) => {
+      if (a === "up-addr") return { status: 200, ms: 100 };
+      throw new Error("timeout");
+    },
+    now: () => T0,
+    concurrency: 2,
+    log: (level, msg) => logs.push(`${level}: ${msg}`),
+    write: async (name, content) => {
+      files[name] = content;
+    },
+    files,
+    logs,
+    ...over,
+  };
+}
+
+describe("runRound", () => {
+  test("happy path records checks and writes both files", async () => {
+    const d = deps();
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("ok");
+    expect(d.db.checksSince(0).length).toBe(2);
+    const json = JSON.parse(d.files["status.json"]!);
+    const by = Object.fromEntries(json.sites.map((s: any) => [s.domain, s]));
+    expect(by["up.anyone"].up).toBe(true);
+    expect(by["down.anyone"].up).toBe(false);
+    expect(d.files["index.html"]).toContain("up.anyone");
+  });
+
+  test("anon client down → no checks recorded, offline state with since", async () => {
+    const d = deps({ socksReachable: async () => false });
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("offline");
+    expect(m.offlineSince).toBe(T0);
+    expect(d.db.checksSince(0).length).toBe(0);
+    expect(d.files["index.html"]).toContain("Checker offline since");
+  });
+
+  test("fetch failure falls back to last good list", async () => {
+    const d = deps();
+    await runRound(d);
+    d.fetchList = async () => {
+      throw new HostsListError("fetch", "all unreachable");
+    };
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("stale-list");
+    expect(d.db.checksSince(0).length).toBe(4);
+  });
+
+  test("tampered list is rejected loudly and not used", async () => {
+    const d = deps({
+      fetchList: async () => {
+        throw new HostsListError("signature", "bad sig");
+      },
+    });
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("no-list");
+    expect(d.logs.some((l) => l.startsWith("error:") && l.includes("signature"))).toBe(true);
+    expect(d.db.checksSince(0).length).toBe(0);
+  });
+
+  test("expired last-good list is not used", async () => {
+    const d = deps();
+    await runRound(d);
+    d.fetchList = async () => {
+      throw new HostsListError("fetch", "down");
+    };
+    d.now = () => T0 + 2 * 86_400_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("no-list");
+  });
+
+  test("prunes checks older than 7 days", async () => {
+    const d = deps();
+    d.db.insertChecks([{ domain: "up.anyone", at: T0 - 8 * 86_400_000, up: true, ms: 1, httpStatus: 200 }]);
+    await runRound(d);
+    expect(d.db.checksSince(0).every((c) => c.at === T0)).toBe(true);
+  });
+
+  test("offline_since clears after recovery", async () => {
+    const d = deps({ socksReachable: async () => false });
+    await runRound(d);
+    d.socksReachable = async () => true;
+    const m = await runRound(d);
+    expect(m.offlineSince).toBeNull();
+    expect(m.checkerState).toBe("ok");
+  });
+
+  test("dropped entries are logged JSON-escaped, never as raw control bytes", async () => {
+    const d = deps({ fetchList: async () => ({ ...list, dropped: [{ domain: "evil\x1b[31m.anyone", address: "x" }] }) });
+    await runRound(d);
+    const line = d.logs.find((l) => l.startsWith("warn: dropped"));
+    expect(line).toBeDefined();
+    expect(line!.includes("\x1b")).toBe(false);
+  });
+});
