@@ -46,6 +46,8 @@ anon --version
 systemctl status anon@default
 ```
 
+**Check the version: it must be 0.4.10.2 or newer.** `.anyone` addresses only work from anon 0.4.10 onwards; older versions (0.4.9.x) only understand the old `.anon` ending and refuse every `.anyone` site with "HostUnreachable". The apt repository should give you a current version. If `anon --version` shows 0.4.9.x, stop and check Anyone's docs or Discord before continuing.
+
 The status should say **active (running)**. anon's real service is `anon@default`; plain `anon` is only a wrapper that always says active. So always check `anon@default` when you want to know whether anon is really working. (Restarting with `systemctl restart anon` is fine: it restarts the real service too.)
 
 ## 3. Get the code

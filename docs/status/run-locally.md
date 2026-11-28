@@ -20,16 +20,19 @@ If you already have the repo, run `bun install` again after each `git pull`.
 
 The checker cannot reach `.anyone` sites by itself. It talks to them through a local Anyone client, the same way your browser does through AnyoneVPN.
 
+**Two things to know first (checked 2026-11-28 with `@anyone-protocol/anyone-client` 1.1.3):**
+
+- **Its default is to run a relay.** Without options it opens `ORPort 9001`, which makes your computer carry other people's traffic. Always pass `-o 0` to turn that off.
+- **The anon binary inside it is too old for `.anyone` sites.** Version 1.1.3 bundles anon 0.4.9.11, which only understands the old `.anon` ending, so every `.anyone` site fails with "HostUnreachable". `.anyone` needs anon **0.4.10.2 or newer**. Download the official `anon-live-linux-amd64.zip` (or the build for your system) from https://github.com/anyone-protocol/ator-protocol/releases, unzip it into its own folder, and point the client at it with `-b`.
+
 ```bash
-npx @anyone-protocol/anyone-client
+npx @anyone-protocol/anyone-client -o 0 --agree -b /path/to/anon-0.4.10.2/anon
 ```
 
-Leave this terminal open. It runs as a client only. It does not run a relay.
+`--agree` accepts Anyone's terms (https://www.anyone.io/terms) without an interactive prompt. Leave this terminal open.
 
-**Confirm these two details on your first run**, since this guide hasn't been checked against every version of the client:
-
-- **When it's ready:** we expect it to print a line containing `Bootstrapped 100%`. If the wording is different, wait until it stops printing progress.
-- **Which port:** we expect it to listen on `127.0.0.1:9050`, the checker's default. If you're unsure, check from another terminal with `ss -ltn | grep 9050` (on a Mac: `lsof -iTCP:9050 -sTCP:LISTEN`). A line in the output means it is listening. If it uses a different port, pass that port to the checker with `SOCKS_PORT=<port>` (see step 4).
+- **When it's ready:** it prints `Bootstrapped 100% (done): Done`.
+- **Which port:** it listens on `127.0.0.1:9050` (SOCKS) and `127.0.0.1:9051` (control). Check from another terminal with `ss -ltn | grep -E '9050|9051|9001'`: you should see 9050 and 9051 on `127.0.0.1` and **nothing on 9001**. If it uses a different SOCKS port, pass it to the checker with `SOCKS_PORT=<port>` (see step 4).
 
 ## 2. Run one round
 
@@ -78,3 +81,7 @@ Run the same command without `--once`. It then checks every 5 minutes, on the 5-
 ## Stop everything
 
 Press Ctrl+C in both terminals. To delete the local data, run `rm -rf tmp`.
+
+## Last verified
+
+2026-11-28: live run against the real network with `anyone-client` 1.1.3 (bundled anon 0.4.9.11). The client bootstrapped client-only (127.0.0.1:9050/9051, nothing on 9001). All three signers answered `HostUnreachable` because that anon predates `.anyone` support (added in 0.4.10). The checker handled it as designed: it logged the warnings, recorded nothing and published `no-list`. A full live round with anon ≥ 0.4.10.2 is still to do.
