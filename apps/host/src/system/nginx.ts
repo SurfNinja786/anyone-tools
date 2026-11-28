@@ -17,6 +17,9 @@ export class NginxError extends Error {
  * hidden-service visitors all arrive from 127.0.0.1, but request paths and times are still not kept.
  */
 export function nginxSiteConfig(port: number): string {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new NginxError(`the site port must be a whole number from 1024 to 65535, not ${port}`);
+  }
   return `# Managed by anyone-host. Serves your .anyone site to anon on this machine only.
 server {
     listen 127.0.0.1:${port};
@@ -71,7 +74,21 @@ async function testAndReload(sys: Sys): Promise<void> {
   await run(sys, "systemctl", ["reload-or-restart", "nginx"], { timeoutMs: TIMEOUTS.nginxReload });
 }
 
+/** True when sites-enabled/anyone-site is missing; throws unless it is our link. */
+async function siteLinkMissing(sys: Sys): Promise<boolean> {
+  const st = await sys.stat(PATHS.nginxSiteEnabled);
+  if (!st) return true;
+  const target = st.type === "symlink" ? await sys.readlink(PATHS.nginxSiteEnabled) : null;
+  if (target === PATHS.nginxSiteAvailable || target === "../sites-available/anyone-site") return false;
+  throw new NginxError(
+    `${PATHS.nginxSiteEnabled} exists but is not anyone-host's link to ${PATHS.nginxSiteAvailable}` +
+      `${target === null ? "" : ` (it points to ${target})`}. Move it out of the way, then run setup again.`,
+  );
+}
+
 export async function installNginxSite(sys: Sys, port: number, opts: { disableDefault: boolean }): Promise<NginxUndo> {
+  const config = nginxSiteConfig(port); // checks the port before anything is touched
+  const linkMissing = await siteLinkMissing(sys);
   const undo: NginxUndo = {
     previousConfig: await readTextIfExists(sys, PATHS.nginxSiteAvailable),
     createdLink: false,
@@ -80,8 +97,8 @@ export async function installNginxSite(sys: Sys, port: number, opts: { disableDe
   try {
     await sys.mkdir("/etc/nginx/sites-available", 0o755);
     await sys.mkdir("/etc/nginx/sites-enabled", 0o755);
-    await writeFileAtomic(sys, PATHS.nginxSiteAvailable, nginxSiteConfig(port), 0o644);
-    if (!(await sys.exists(PATHS.nginxSiteEnabled))) {
+    await writeFileAtomic(sys, PATHS.nginxSiteAvailable, config, 0o644);
+    if (linkMissing) {
       await sys.symlink(PATHS.nginxSiteAvailable, PATHS.nginxSiteEnabled);
       undo.createdLink = true;
     }

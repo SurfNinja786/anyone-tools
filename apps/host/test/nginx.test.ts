@@ -31,6 +31,14 @@ describe("nginxSiteConfig", () => {
   });
 });
 
+describe("nginxSiteConfig port check", () => {
+  test("only an integer port in 1024-65535", () => {
+    for (const bad of [0, 80, 1023, 65536, 8091.5, Number.NaN, -1]) expect(() => nginxSiteConfig(bad)).toThrow(NginxError);
+    expect(nginxSiteConfig(1024)).toContain("listen 127.0.0.1:1024;");
+    expect(nginxSiteConfig(65535)).toContain("listen 127.0.0.1:65535;");
+  });
+});
+
 describe("choosePort", () => {
   const taken = (ports: number[]) => async (p: number) => ports.includes(p);
   test("keeps the port already in state", async () => {
@@ -91,6 +99,27 @@ describe("installNginxSite", () => {
     expect(await sys.exists(PATHS.nginxSiteAvailable)).toBe(false);
     expect(await sys.exists(PATHS.nginxSiteEnabled)).toBe(false);
     expect(await sys.readlink(PATHS.nginxDefaultEnabled)).toBe(PATHS.nginxDefaultAvailable);
+  });
+
+  test("refuses a sites-enabled/anyone-site that is not our link, and writes nothing", async () => {
+    for (const seed of [
+      (sys: ReturnType<typeof nginxSys>) => sys.seedFile(PATHS.nginxSiteEnabled, "server { listen 80; }\n"),
+      (sys: ReturnType<typeof nginxSys>) => sys.seedLink(PATHS.nginxSiteEnabled, "/etc/nginx/sites-available/other"),
+    ]) {
+      const sys = seed(nginxSys());
+      const before = sys.paths();
+      await expect(installNginxSite(sys, 8091, { disableDefault: true })).rejects.toThrow(
+        /sites-enabled\/anyone-site.*not anyone-host's link/,
+      );
+      expect(sys.paths()).toEqual(before);
+      expect(sys.commands()).toEqual([]);
+    }
+  });
+
+  test("accepts our link, absolute or relative, and leaves it alone", async () => {
+    const sys = nginxSys().seedLink(PATHS.nginxSiteEnabled, "../sites-available/anyone-site");
+    expect((await installNginxSite(sys, 8091, { disableDefault: false })).createdLink).toBe(false);
+    expect(await sys.readlink(PATHS.nginxSiteEnabled)).toBe("../sites-available/anyone-site");
   });
 
   test("on a re-run, undo restores the previous config instead of deleting it", async () => {
