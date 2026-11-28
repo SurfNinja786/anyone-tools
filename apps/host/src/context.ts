@@ -34,6 +34,13 @@ export interface Ctx {
   random: (n: number) => Uint8Array;
 }
 
+/** SUDO_UID as a uid (a non-negative integer up to 2^32 - 1), or null when unset or malformed. */
+export function parseSudoUid(raw: string | undefined): number | null {
+  if (raw === undefined || !/^\d{1,10}$/.test(raw)) return null;
+  const n = Number(raw);
+  return n <= 0xffffffff ? n : null;
+}
+
 export class RootError extends Error {
   constructor(message: string) {
     super(message);
