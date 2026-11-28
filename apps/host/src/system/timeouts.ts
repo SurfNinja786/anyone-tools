@@ -38,6 +38,8 @@ export const TIMEOUTS = {
   debconf: 60_000,
   /** `<new binary> --version` during update, before it replaces the old one. */
   newBinaryVersion: 30_000,
+  /** `tar` of the hidden-service key folder (a few small files) for backup-keys. */
+  tar: 60_000,
 } as const;
 
 /** Pause between apt-get attempts while a lists or archives lock is held. */
