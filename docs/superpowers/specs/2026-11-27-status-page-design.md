@@ -131,7 +131,7 @@ SQLite at `/var/lib/anyone-status/status.db`.
 ```
 sites(domain TEXT PK, address TEXT, first_seen INT, last_listed INT, removed INT)
 checks(id INT PK, domain TEXT, at INT, up INT, ms INT NULL, http_status INT NULL)
-meta(key TEXT PK, value TEXT)   -- last_good_list, last_round_at, checker_state
+meta(key TEXT PK, value TEXT)   -- last_good_list, offline_since, last_round_at
 ```
 
 - Rows in `checks` older than 7 days are pruned after each round.
@@ -147,6 +147,8 @@ It writes two files atomically (write to a temp file, then rename) into
 - `generated_at`
 - `list_published`
 - `checker_state`
+- `offline_since` (ISO time, or null)
+- `last_round_at` (ISO time of the last round that recorded checks, or null)
 - `sites[]`, each with `domain`, `address`, `up`, `last_check`, `ms`,
   `http_status`, `uptime_24h`, `uptime_7d`, `bars` (7 daily buckets) and `removed`
 

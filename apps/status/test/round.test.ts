@@ -52,6 +52,21 @@ describe("runRound", () => {
     expect(d.files["index.html"]).toContain("up.anyone");
   });
 
+  test("last_round_at is published after a recorded round and kept through an offline one", async () => {
+    const d = deps({ socksReachable: async () => false });
+    let m = await runRound(d);
+    expect(m.lastRoundAt).toBeNull();
+    expect(JSON.parse(d.files["status.json"]!).last_round_at).toBeNull();
+    d.socksReachable = async () => true;
+    m = await runRound(d);
+    expect(m.lastRoundAt).toBe(T0);
+    d.socksReachable = async () => false;
+    d.now = () => T0 + 300_000;
+    m = await runRound(d);
+    expect(m.lastRoundAt).toBe(T0);
+    expect(JSON.parse(d.files["status.json"]!).last_round_at).toBe(new Date(T0).toISOString());
+  });
+
   test("anon client down → no checks recorded, offline state with since", async () => {
     const d = deps({ socksReachable: async () => false });
     const m = await runRound(d);

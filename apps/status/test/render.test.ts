@@ -9,6 +9,7 @@ const model: PageModel = {
   listPublished: Date.UTC(2026, 10, 27, 11, 55, 0),
   checkerState: "ok",
   offlineSince: null,
+  lastRoundAt: Date.UTC(2026, 10, 27, 11, 59, 30),
   sites: [
     {
       domain: "good.anyone",
@@ -38,6 +39,8 @@ describe("render", () => {
     const j = JSON.parse(renderJson(model));
     expect(j.generated_at).toBe("2026-11-27T12:00:00.000Z");
     expect(j.checker_state).toBe("ok");
+    expect(j.last_round_at).toBe("2026-11-27T11:59:30.000Z");
+    expect(JSON.parse(renderJson({ ...model, lastRoundAt: null })).last_round_at).toBeNull();
     expect(j.sites[0]).toEqual({
       domain: "good.anyone",
       address: "c2ufao3nkeqk7mgdsferzbgtgpwsc36gzznyypqt46gyqz7bmd2aztqd.anyone",

@@ -17,6 +17,8 @@ export interface PageModel {
   listPublished: number | null;
   checkerState: CheckerState;
   offlineSince: number | null;
+  /** When the last round that recorded checks ran, or null if none has. */
+  lastRoundAt: number | null;
   sites: SiteView[];
 }
 
@@ -45,6 +47,7 @@ export function renderJson(m: PageModel): string {
       list_published: iso(m.listPublished),
       checker_state: m.checkerState,
       offline_since: iso(m.offlineSince),
+      last_round_at: iso(m.lastRoundAt),
       sites: m.sites.map((s) => ({
         domain: s.domain,
         address: s.address,

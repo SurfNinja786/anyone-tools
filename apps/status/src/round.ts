@@ -25,6 +25,14 @@ interface StoredList {
 
 const META_LIST = "last_good_list";
 const META_OFFLINE = "offline_since";
+const META_LAST_ROUND = "last_round_at";
+
+/** Parses a numeric meta value; anything missing or non-numeric is null. */
+function metaTime(db: StatusDb, key: string): number | null {
+  const raw = db.getMeta(key);
+  const n = raw === null || raw === "" ? NaN : Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
 
 function isStoredList(v: unknown): v is StoredList {
   if (typeof v !== "object" || v === null) return false;
@@ -62,8 +70,6 @@ function corruptLogger(log?: RoundDeps["log"]): ((reason: string) => void) | und
 
 export function buildModel(db: StatusDb, now: number, state: CheckerState, log?: RoundDeps["log"]): PageModel {
   const checks = db.checksSince(now - 7 * DAY_MS);
-  const offlineRaw = db.getMeta(META_OFFLINE);
-  const offline = offlineRaw === null || offlineRaw === "" ? NaN : Number(offlineRaw);
   const last = loadLastGood(db, corruptLogger(log));
   const byDomain = new Map<string, CheckRow[]>();
   for (const c of checks) {
@@ -75,7 +81,8 @@ export function buildModel(db: StatusDb, now: number, state: CheckerState, log?:
     generatedAt: now,
     listPublished: last?.published ?? null,
     checkerState: state,
-    offlineSince: Number.isFinite(offline) ? offline : null,
+    offlineSince: metaTime(db, META_OFFLINE),
+    lastRoundAt: metaTime(db, META_LAST_ROUND),
     sites: db.sites().map((s) => ({
       domain: s.domain,
       address: s.address,
@@ -163,7 +170,7 @@ async function round(d: RoundDeps, now: number): Promise<PageModel> {
   }
   d.db.insertChecks(rows);
   d.db.prune(now - 7 * DAY_MS);
-  d.db.setMeta("last_round_at", String(now));
+  d.db.setMeta(META_LAST_ROUND, String(now));
   d.log("info", `checked ${rows.length} sites: ${rows.filter((r) => r.up).length} up`);
   return publish(d, state);
 }
