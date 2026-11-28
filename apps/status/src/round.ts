@@ -112,6 +112,9 @@ async function round(d: RoundDeps, now: number): Promise<PageModel> {
 
   let entries: HostEntry[];
   let state: CheckerState = "ok";
+  // True once something proves the anon client can reach signers: a verified list, or any
+  // error other than "fetch" (a document arrived, even if it was rejected).
+  let clientProven = true;
   try {
     const list = await d.fetchList();
     const stored: StoredList = {
@@ -130,11 +133,12 @@ async function round(d: RoundDeps, now: number): Promise<PageModel> {
   } catch (e) {
     const err = e instanceof HostsListError ? e : new HostsListError("fetch", String(e));
     const tamper = TAMPER_CODES.includes(err.code);
+    clientProven = err.code !== "fetch";
     d.log(tamper ? "error" : "warn", `hosts list rejected (${err.code}): ${err.message}`);
     const last = loadLastGood(d.db, corruptLogger(d.log));
     if (!last || last.validUntil <= now) {
       // Any code but "fetch" means a document arrived, which proves the anon client works.
-      if (err.code !== "fetch") d.db.deleteMeta(META_OFFLINE);
+      if (clientProven) d.db.deleteMeta(META_OFFLINE);
       return publish(d, "no-list");
     }
     entries = last.entries;
@@ -145,7 +149,8 @@ async function round(d: RoundDeps, now: number): Promise<PageModel> {
   if (state === "stale-list") {
     // The SOCKS port can be open while anon is still bootstrapping: every signer fetch and
     // every probe fails. Per the spec, that is "client not bootstrapped": record nothing.
-    if (rows.length > 0 && rows.every((r) => !r.up)) {
+    // Skipped when the client is proven: then every site really is down.
+    if (!clientProven && rows.length > 0 && rows.every((r) => !r.up)) {
       if (!d.db.getMeta(META_OFFLINE)) d.db.setMeta(META_OFFLINE, String(now));
       d.log("warn", "list fetch and all probes failed; treating anon client as not bootstrapped");
       return publish(d, "offline");

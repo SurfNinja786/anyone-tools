@@ -282,4 +282,22 @@ describe("runRound", () => {
     expect(m.checkerState).toBe("no-list");
     expect(m.offlineSince).toBeNull();
   });
+
+  test("stale list with a non-fetch code and every probe down records checks as stale-list", async () => {
+    const d = deps();
+    await runRound(d);
+    const before = d.db.checksSince(0).length;
+    d.fetchList = async () => {
+      throw new HostsListError("expired", "list expired");
+    };
+    d.probe = async () => {
+      throw new Error("timeout");
+    };
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("stale-list");
+    expect(m.offlineSince).toBeNull();
+    expect(d.db.checksSince(0).length).toBe(before + 2);
+    expect(d.logs.some((l) => l.includes("not bootstrapped"))).toBe(false);
+  });
 });
