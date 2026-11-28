@@ -5,6 +5,11 @@ import { applyAnonrc } from "../src/system/anonrc";
 import { installNginxSite, removeNginxSite } from "../src/system/nginx";
 import { installWatchdog, isActive, removeWatchdog, restartUnit, watchdogServiceUnit } from "../src/system/systemd";
 import { TIMEOUTS, WATCHDOG_WORST_CASE_MS } from "../src/system/timeouts";
+import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
+import { ALERT_ATTEMPTS, HTTPS_TIMEOUT_MS, SOCKS_TIMEOUT_MS } from "../src/alerts";
+import { DEFAULT_LOCK_TIMEOUT_MS } from "../src/sys";
+import { PROBE_ATTEMPTS, RECHECK_DELAY_MS, RESTART_UNITS } from "../src/watchdog";
+import { LIST_TIMEOUT_MS, SITE_TIMEOUT_MS } from "../src/wire";
 import { FakeSys } from "./helpers/fake-sys";
 
 const timeoutOf = (sys: FakeSys, command: string) => sys.calls.find((c) => [c.cmd, ...c.args].join(" ") === command)?.opts?.timeoutMs;
@@ -67,6 +72,18 @@ describe("explicit short timeouts", () => {
     const m = /^TimeoutStartSec=(\d+)min$/m.exec(watchdogServiceUnit());
     expect(m).not.toBeNull();
     expect(Number(m![1]) * 60_000).toBeGreaterThan(WATCHDOG_WORST_CASE_MS);
-    expect(WATCHDOG_WORST_CASE_MS).toBe(760_000);
+  });
+
+  test("WATCHDOG_WORST_CASE_MS is the sum of the real per-step constants", () => {
+    const sum =
+      PROBE_ATTEMPTS * SITE_TIMEOUT_MS + // site check, one retry
+      LIVE_SIGNERS.length * LIST_TIMEOUT_MS + // hosts list, each signer in turn
+      RESTART_UNITS.reduce((t, u) => t + u.timeoutMs, 0) + // restart anon@default, then nginx
+      RECHECK_DELAY_MS + // wait before the re-check
+      PROBE_ATTEMPTS * SITE_TIMEOUT_MS + // re-check, one retry
+      ALERT_ATTEMPTS * Math.max(HTTPS_TIMEOUT_MS, SOCKS_TIMEOUT_MS) + // alert, one retry
+      DEFAULT_LOCK_TIMEOUT_MS; // STATE_LOCK wait for the final save
+    expect(sum).toBe(WATCHDOG_WORST_CASE_MS);
+    expect(WATCHDOG_WORST_CASE_MS).toBe(790_000);
   });
 });

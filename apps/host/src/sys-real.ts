@@ -2,7 +2,7 @@ import { constants, lstatSync, unlinkSync, type Stats } from "node:fs";
 import { lchown, link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { posix } from "node:path";
-import { isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
+import { DEFAULT_LOCK_TIMEOUT_MS, isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
 
 const { O_WRONLY, O_RDONLY, O_CREAT, O_TRUNC, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = constants;
 /** O_NONBLOCK so a FIFO planted at the path cannot hang us; it has no effect on regular files. */
@@ -11,7 +11,6 @@ const CREATE_FLAGS = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK;
 const READ_FLAGS = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
 const CHUNK = 65_536;
 
-const LOCK_TIMEOUT_MS = 10_000;
 const LOCK_RETRY_MS = 50;
 const LOCK_UNWRITTEN_STALE_MS = 30_000;
 
@@ -236,7 +235,7 @@ function untrackLock(path: string): void {
   }
 }
 
-async function withLock<T>(path: string, fn: () => Promise<T>, timeoutMs = LOCK_TIMEOUT_MS): Promise<T> {
+async function withLock<T>(path: string, fn: () => Promise<T>, timeoutMs = DEFAULT_LOCK_TIMEOUT_MS): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let fh: Handle;
   for (;;) {

@@ -128,6 +128,9 @@ export interface Sys {
   now(): number;
 }
 
+/** How long withLock waits for a held lock before EBUSY, unless the caller passes `timeoutMs`. */
+export const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
+
 /** The error shape both implementations throw for a refused symlink and other contract errors. */
 export function sysError(code: string, path: string, message = code): Error & { code: string; path: string } {
   return Object.assign(new Error(`${message}: ${path}`), { code, path });

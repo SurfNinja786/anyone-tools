@@ -42,19 +42,19 @@ export const TIMEOUTS = {
 export const APT_LOCK_RETRY_MS = 10_000;
 
 /**
- * The watchdog's worst case, step by step (spec "watchdog"; per-step deadlines from Tasks 17, 19
- * and 20, which must keep these numbers or update this sum):
+ * The watchdog's worst case, step by step (spec "watchdog"; per-step deadlines from wire.ts,
+ * watchdog.ts and alerts.ts; test/timeouts.test.ts rebuilds this sum from those constants):
  *   site check, one retry          2 × 60 s  = 120 s
- *   hosts list fetch                            60 s
+ *   hosts list, 3 signers in turn  3 × 30 s  =  90 s
  *   restart anon@default                       120 s
  *   restart nginx                               90 s
  *   wait before the re-check                   120 s
  *   re-check, one retry            2 × 60 s  = 120 s
  *   alert (SOCKS, one retry)       2 × 60 s  = 120 s
  *   STATE_LOCK wait for the save                10 s
- *   total                                      760 s (12 min 40 s)
+ *   total                                      790 s (13 min 10 s)
  * The unit's TimeoutStartSec is 15 min. A oneshot that is still running is not started again by
  * the timer, so a long run never overlaps the next one.
  */
-export const WATCHDOG_WORST_CASE_MS = (120 + 60 + 120 + 90 + 120 + 120 + 120 + 10) * 1000;
+export const WATCHDOG_WORST_CASE_MS = (120 + 90 + 120 + 90 + 120 + 120 + 120 + 10) * 1000;
 export const WATCHDOG_TIMEOUT_START_MIN = 15;

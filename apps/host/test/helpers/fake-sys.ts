@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import { sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "../../src/sys";
+import { DEFAULT_LOCK_TIMEOUT_MS, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "../../src/sys";
 
 type Node =
   | { kind: "file"; data: Uint8Array; mode: number; uid: number; gid: number }
@@ -218,7 +218,7 @@ export class FakeSys implements Sys {
 
   /** Like realSys: an exclusive lock file holding a pid, polled every 5 ms (real time). Never stale. */
   async withLock<T>(path: string, fn: () => Promise<T>, opts: { timeoutMs?: number } = {}): Promise<T> {
-    const deadline = Date.now() + (opts.timeoutMs ?? 10_000);
+    const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
     for (;;) {
       try {
         await this.writeFile(path, `${process.pid}\n`, 0o600, { exclusive: true });
