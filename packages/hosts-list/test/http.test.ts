@@ -76,6 +76,192 @@ describe("httpGet", () => {
   });
 });
 
+type RawHandler = (sock: net.Socket) => void;
+
+async function withRawServer<T>(handler: RawHandler, fn: (dial: Dial) => Promise<T>): Promise<T> {
+  const sockets = new Set<net.Socket>();
+  const srv = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("error", () => {});
+    sock.once("data", () => handler(sock));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const rawPort = (srv.address() as AddressInfo).port;
+  const dial: Dial = () =>
+    new Promise((resolve, reject) => {
+      const s = net.connect(rawPort, "127.0.0.1");
+      s.once("connect", () => resolve(s));
+      s.once("error", reject);
+    });
+  try {
+    return await fn(dial);
+  } finally {
+    for (const s of sockets) s.destroy();
+    srv.close();
+  }
+}
+
+describe("httpGet against hostile raw servers", () => {
+  test("bytes with no CRLF fail with 'too long' well before the timeout", async () => {
+    let iv: ReturnType<typeof setInterval> | undefined;
+    const t0 = performance.now();
+    const err = await withRawServer(
+      (sock) => {
+        iv = setInterval(() => {
+          if (sock.destroyed) return clearInterval(iv);
+          sock.write("A".repeat(4096));
+        }, 2);
+      },
+      (dial) => httpGet(dial, "x.anyone", "/", { timeoutMs: 5000, readBody: false }).catch((e) => e),
+    );
+    clearInterval(iv);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toMatch(/too long/);
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
+
+  test("headers with no end fail with 'headers too long' in body mode", async () => {
+    let iv: ReturnType<typeof setInterval> | undefined;
+    const err = await withRawServer(
+      (sock) => {
+        sock.write("HTTP/1.1 200 OK\r\n");
+        iv = setInterval(() => {
+          if (sock.destroyed) return clearInterval(iv);
+          sock.write("X-Junk: " + "a".repeat(4000) + "\r\n");
+        }, 2);
+      },
+      (dial) => httpGet(dial, "x.anyone", "/", { timeoutMs: 5000, readBody: true }).catch((e) => e),
+    );
+    clearInterval(iv);
+    expect(err.message).toMatch(/headers too long/);
+  });
+
+  test("an over-cap body fails with the default maxBodyBytes", async () => {
+    await withRawServer(
+      (sock) => {
+        sock.write("HTTP/1.1 200 OK\r\n\r\n");
+        sock.end("x".repeat(1_048_576 + 10));
+      },
+      async (dial) => {
+        await expect(httpGet(dial, "x.anyone", "/", { timeoutMs: 5000, readBody: true })).rejects.toThrow(/too large/);
+      },
+    );
+  });
+
+  test("a Content-Length over the cap fails", async () => {
+    await withRawServer(
+      (sock) => sock.write("HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\nabc"),
+      async (dial) => {
+        await expect(httpGet(dial, "x.anyone", "/", { timeoutMs: 5000, readBody: true })).rejects.toThrow(/too large/);
+      },
+    );
+  });
+
+  test("status line split across two writes", async () => {
+    const handler: RawHandler = (sock) => {
+      sock.write("HTTP/1.");
+      setTimeout(() => sock.end("1 200 OK\r\nContent-Length: 2\r\n\r\nok"), 30);
+    };
+    const statusOnly = await withRawServer(handler, (dial) =>
+      httpGet(dial, "x.anyone", "/", { timeoutMs: 2000, readBody: false }),
+    );
+    expect(statusOnly.status).toBe(200);
+    const full = await withRawServer(handler, (dial) => httpGet(dial, "x.anyone", "/", { timeoutMs: 2000, readBody: true }));
+    expect(full).toMatchObject({ status: 200, body: "ok" });
+  });
+
+  test("connection closing before the header end rejects", async () => {
+    await withRawServer(
+      (sock) => sock.end("HTTP/1.1 200 OK\r\nContent-Le"),
+      async (dial) => {
+        await expect(httpGet(dial, "x.anyone", "/", { timeoutMs: 2000, readBody: true })).rejects.toThrow(/incomplete headers/);
+      },
+    );
+  });
+
+  test("timeout fires while reading the body", async () => {
+    await withRawServer(
+      (sock) => sock.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello"),
+      async (dial) => {
+        await expect(httpGet(dial, "x.anyone", "/", { timeoutMs: 300, readBody: true })).rejects.toThrow(/timeout after 300ms/);
+      },
+    );
+  });
+
+  test("Content-Length response completes without waiting for close", async () => {
+    const r = await withRawServer(
+      (sock) => sock.write("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"),
+      (dial) => httpGet(dial, "x.anyone", "/", { timeoutMs: 3000, readBody: true }),
+    );
+    expect(r).toMatchObject({ status: 200, body: "hello" });
+    expect(r.ms).toBeLessThan(1000);
+  });
+
+  test("Content-Length response closed early rejects with truncated body", async () => {
+    await withRawServer(
+      (sock) => sock.end("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"),
+      async (dial) => {
+        await expect(httpGet(dial, "x.anyone", "/", { timeoutMs: 2000, readBody: true })).rejects.toThrow(/truncated body/);
+      },
+    );
+  });
+});
+
+describe("httpGet dial deadline", () => {
+  test("a dial that never resolves times out within about timeoutMs", async () => {
+    const never: Dial = () => new Promise(() => {});
+    const t0 = performance.now();
+    const err = await httpGet(never, "x.anyone", "/", { timeoutMs: 200, readBody: false }).catch((e) => e);
+    expect(err.message).toMatch(/timeout after 200ms.*\(connect\)/);
+    expect(performance.now() - t0).toBeLessThan(600);
+  });
+
+  test("a socket that arrives after the timeout is destroyed", async () => {
+    let late: net.Socket | undefined;
+    const slow: Dial = () =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          const s = net.connect(port, "127.0.0.1");
+          s.once("connect", () => {
+            late = s;
+            resolve(s);
+          });
+        }, 250);
+      });
+    await expect(httpGet(slow, "x.anyone", "/text", { timeoutMs: 100, readBody: false })).rejects.toThrow(/timeout/);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(late).toBeDefined();
+    expect(late!.destroyed).toBe(true);
+  });
+});
+
+describe("httpGet request validation", () => {
+  const counting = () => {
+    let calls = 0;
+    const dial: Dial = () => {
+      calls++;
+      return Promise.reject(new Error("should not dial"));
+    };
+    return { dial, calls: () => calls };
+  };
+
+  test("rejects hosts that could inject headers", async () => {
+    for (const host of ["x.anyone\r\nEvil: 1", "x.anyone ", "", "X.ANYONE", "a".repeat(254)]) {
+      const c = counting();
+      await expect(httpGet(c.dial, host, "/", { timeoutMs: 500, readBody: false })).rejects.toThrow(/invalid host/);
+      expect(c.calls()).toBe(0);
+    }
+  });
+
+  test("rejects paths that are not absolute or contain control chars or spaces", async () => {
+    for (const path of ["tld/anyone", "", "/a b", "/a\r\nEvil: 1", "/a\x00", "/a\x7f", "/a\t"]) {
+      const c = counting();
+      await expect(httpGet(c.dial, "x.anyone", path, { timeoutMs: 500, readBody: false })).rejects.toThrow(/invalid path/);
+      expect(c.calls()).toBe(0);
+    }
+  });
+});
+
 describe("decodeChunked", () => {
   test("decodes with extensions", () => {
     expect(decodeChunked(Buffer.from("3;ext=1\r\nabc\r\n0\r\n\r\n")).toString()).toBe("abc");
