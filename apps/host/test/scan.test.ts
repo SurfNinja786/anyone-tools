@@ -49,6 +49,7 @@ describe("extractHtmlUrls", () => {
       resources: ["https://fonts.example/css", "https://cdn.example/a.js", "a.png", "https://img.example/b.png", "https://v.example/p.jpg"],
       links: ["https://example.com/page", "https://example.org"],
       redirects: [],
+      unscannable: 0,
     });
   });
 
@@ -86,8 +87,10 @@ describe("extractHtmlUrls", () => {
   const EVIL = `<img src="https://evil.example/a.png">`;
   const evil = (html: string) => extractHtmlUrls(html).resources.includes("https://evil.example/a.png");
 
-  test("the URL is found whichever way a browser reads the context (html, markup and quote-blind passes)", () => {
+  test("every candidate tag is parsed on its own, so no context (comment, raw text, foreign content, quote) hides one", () => {
     for (const html of [
+      `<script><!--</script><svg><style>${EVIL}`,
+      `<math></svg><style>${EVIL}`, // a browser stays in math: the style holds markup
       `<svg><style>${EVIL}</style></svg>`,
       `<svg><p><style>${EVIL}</style>`,
       `<math><mi><style>${EVIL}</style>`,
@@ -95,60 +98,93 @@ describe("extractHtmlUrls", () => {
       `<svg><foreignObject><textarea>${EVIL}</textarea></foreignObject></svg>`,
       `<script>var s='<b title="';</script>${EVIL}`,
       `<!-- <a title=" -->${EVIL}`,
+      `<!-- ${EVIL} -->`, // inside a comment: reported anyway (a false positive is fine)
+      `<!-- never closed ${EVIL}`,
       `<textarea><a title="</textarea>${EVIL}`,
       `<STYLE>/* <a title=" */</sTyLe>${EVIL}`,
       `<title>x <a title="</title >${EVIL}`,
       `<xmp><a title="</xmp><iframe><a title="</iframe><noembed><a "</noembed><noframes><a "</noframes>${EVIL}`,
-      `<!x <a title=" >${EVIL}`, // a bogus comment holds no tags for a browser
+      `<!x <a title=" >${EVIL}`,
       `<?php <a title=" ?>${EVIL}`,
-      `<svg><![CDATA[ > <a title=" ]]>${EVIL}</svg>`, // CDATA in foreign content
-      `<p title="oops ${EVIL}`, // unterminated quote: resume, never stop
-      `<p title="x" ${EVIL}`, // end of file inside a tag
+      `<svg><![CDATA[ > <a title=" ]]>${EVIL}</svg>`,
+      `<p title="oops ${EVIL}`,
+      `<p title="${EVIL}">`, // inside another tag's quoted value
+      `<p title="x" ${EVIL}`,
     ]) {
       expect({ html, found: evil(html) }).toEqual({ html, found: true });
     }
   });
 
-  test("an unterminated quote does not end the scan: later tags are still read", () => {
+  test("an unterminated quote does not stop later tags from being read", () => {
     const html = `<img src="https://a.example/1.png"><p title="oops"><b title='x><img src=https://b.example/2.png><img src="https://c.example/3.png">`;
     expect(extractHtmlUrls(html).resources).toEqual(["https://a.example/1.png", "https://b.example/2.png", "https://c.example/3.png"]);
   });
 
-  test("the passes are merged and deduplicated by attribute and value", () => {
+  test("a candidate whose quote does not close in its window is re-read quote-blind, up to its first >", () => {
+    const r = extractHtmlUrls(`<img title='never closed src="https://q.example/a.png">`);
+    expect(r.resources).toContain("https://q.example/a.png");
+    expect(r.unscannable).toBe(0);
+  });
+
+  test("a tag with no > within 16 KiB is unscannable: a warning, fail closed", async () => {
+    const html = `<img alt="${"x".repeat(20 * 1024)}" src="https://far.example/a.png">`;
+    expect(extractHtmlUrls(html).unscannable).toBe(1);
+    const sys = new FakeSys().seedFile("/s/index.html", html);
+    expect(await scanSite(sys, "/s")).toEqual([
+      { level: "warn", kind: "unscannable-tag", file: "index.html", detail: "a tag is too long or malformed to check (1 found)" },
+    ]);
+    expect(extractHtmlUrls(`<img alt="${"x".repeat(15 * 1024)}" src="https://near.example/a.png">`).resources).toEqual([
+      "https://near.example/a.png",
+    ]);
+  });
+
+  test("results are deduplicated by list, attribute and value", () => {
     expect(extractHtmlUrls(`<img src="a.png"><img src="a.png"><script>'${EVIL}'</script><img srcset="a.png 1x">`)).toEqual({
-      resources: ["a.png", "a.png", "https://evil.example/a.png"], // src and srcset are different attributes
+      resources: ["a.png", "https://evil.example/a.png", "a.png"], // src and srcset are different attributes
       links: [],
       redirects: [],
+      unscannable: 0,
     });
     expect(extractHtmlUrls(`<img src="x.png" poster="x.png">`).resources).toEqual(["x.png", "x.png"]);
   });
 
-  test("tags in a raw-text element are reported too (they may be markup in foreign content); comments are skipped", () => {
-    expect(extractHtmlUrls(`<!-- ${EVIL} -->`).resources).toEqual([]);
-    expect(extractHtmlUrls(`<script src="https://cdn.example/s.js">document.write('${EVIL}')</script>`).resources).toEqual([
-      "https://cdn.example/s.js",
-      "https://evil.example/a.png",
-    ]);
-  });
-
-  test("comments end at -->, --!> or an abrupt <!--> / <!--->, as in browsers", () => {
-    expect(evil(`<!-->${EVIL}-->`)).toBe(true);
-    expect(evil(`<!--->${EVIL}-->`)).toBe(true);
-    expect(evil(`<!-- x --!>${EVIL}-->`)).toBe(true);
-    expect(evil(`<!-- never closed ${EVIL}`)).toBe(false);
-  });
-
-  test("5 MB of adversarial input stays linear in every pass", () => {
+  test("an ordinary 4 MB page with inline scripts and SVG is fully scanned: no unscannable tags", () => {
+    const block = `<div class="card"><h2 id="t">Title</h2><p>Some <b>text</b> &amp; <a href="post.html">a link</a>.</p>
+<svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/></svg>
+<script>for (let i = 0; i<n.length; i++) { if (a<b && c > d) x(i); }</script></div>\n`;
+    const html = `${block.repeat(Math.floor((4 * 1024 * 1024) / block.length))}${EVIL}`;
     const started = performance.now();
-    expect(evil(`<script>${'<a title="x" '.repeat(400_000)}${EVIL}`)).toBe(true);
-    expect(evil(`${"<!--".repeat(1_000_000)}`)).toBe(false);
-    expect(evil(`${"<!---->".repeat(500_000)}${EVIL}`)).toBe(true);
-    expect(evil(`${"<script></script>".repeat(250_000)}${EVIL}`)).toBe(true);
-    expect(evil(`${'<a x=">"'.repeat(600_000)}"${EVIL}`)).toBe(true); // a far unterminated quote after many closed ones
-    expect(evil(`${"<a b".repeat(1_200_000)}${EVIL}`)).toBe(true); // no ">" until the very end
-    expect(evil(`${"<!x ".repeat(1_200_000)}>${EVIL}`)).toBe(true);
-    expect(evil(`${"<![CDATA[".repeat(500_000)}${EVIL}`)).toBe(true);
+    const r = extractHtmlUrls(html);
     expect(performance.now() - started).toBeLessThan(2000);
+    expect(r.unscannable).toBe(0);
+    expect(r.resources).toEqual(["https://evil.example/a.png"]);
+  });
+
+  test("5 MB of adversarial input is linear (a window per candidate and a global step budget)", () => {
+    const time = (f: () => void) => {
+      const started = performance.now();
+      f();
+      return performance.now() - started;
+    };
+    let total = 0;
+    total += time(() => expect(extractHtmlUrls('<a title="'.repeat(500_000)).unscannable).toBe(500_000));
+    // Every ">" is inside quotes for every candidate: the budget stops the scan, with a warning.
+    total += time(() => {
+      const r = extractHtmlUrls(`${'<a x=">"'.repeat(600_000)}"${EVIL}`);
+      expect(r.resources.includes("https://evil.example/a.png") || r.unscannable > 0).toBe(true);
+    });
+    total += time(() => expect(evil(`<script>${'<a title="x" '.repeat(400_000)}${EVIL}`)).toBe(true));
+    total += time(() => expect(evil(`${"<!---->".repeat(500_000)}${EVIL}`)).toBe(true));
+    total += time(() => {
+      const r = extractHtmlUrls(`${"<a b ".repeat(1_000_000)}${EVIL}`);
+      expect(r.resources.includes("https://evil.example/a.png") || r.unscannable > 0).toBe(true);
+    });
+    total += time(() => expect(evil(`${"<a b>".repeat(1_000_000)}${EVIL}`)).toBe(true));
+    total += time(() => {
+      const r = extractHtmlUrls(`${"<a<a<a<a".repeat(600_000)}>${EVIL}`); // overlapping names exhaust the budget
+      expect(r.resources.includes("https://evil.example/a.png") || r.unscannable > 0).toBe(true);
+    });
+    expect(total).toBeLessThan(2000);
   });
 
   test("style content is still checked by the CSS and tracker scans of the whole page", async () => {
@@ -160,7 +196,7 @@ describe("extractHtmlUrls", () => {
     ]);
   });
 
-  test("stays linear on pathological input and still finds a resource after it", () => {
+  test("many short candidates before a real tag are fast", () => {
     const html = `${'<a"x"'.repeat(1_000_000)}><img src="https://late.example/b.png">`;
     const started = performance.now();
     expect(extractHtmlUrls(html).resources).toEqual(["https://late.example/b.png"]);
