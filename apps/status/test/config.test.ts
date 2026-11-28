@@ -27,6 +27,26 @@ describe("config", () => {
     expect(() => loadConfig({ SOCKS_PORT: "abc" })).toThrow(/SOCKS_PORT/);
   });
 
+  test("validates ranges", () => {
+    const ok = (env: Record<string, string>) => expect(() => loadConfig(env)).not.toThrow();
+    const bad = (env: Record<string, string>, re: RegExp) => expect(() => loadConfig(env)).toThrow(re);
+    ok({ SOCKS_PORT: "1" });
+    ok({ SOCKS_PORT: "65535" });
+    bad({ SOCKS_PORT: "0" }, /SOCKS_PORT/);
+    bad({ SOCKS_PORT: "65536" }, /SOCKS_PORT must be an integer between 1 and 65535/);
+    ok({ INTERVAL_MS: "10000" });
+    bad({ INTERVAL_MS: "9999" }, /INTERVAL_MS must be an integer at least 10000/);
+    bad({ INTERVAL_MS: "5" }, /INTERVAL_MS/);
+    ok({ CONCURRENCY: "1" });
+    ok({ CONCURRENCY: "8" });
+    bad({ CONCURRENCY: "0" }, /CONCURRENCY/);
+    bad({ CONCURRENCY: "9" }, /CONCURRENCY must be an integer between 1 and 8/);
+    ok({ SITE_TIMEOUT_MS: "1000", LIST_TIMEOUT_MS: "1000" });
+    bad({ SITE_TIMEOUT_MS: "999" }, /SITE_TIMEOUT_MS must be an integer at least 1000/);
+    bad({ LIST_TIMEOUT_MS: "999" }, /LIST_TIMEOUT_MS must be an integer at least 1000/);
+    bad({ LIST_TIMEOUT_MS: "1.5" }, /LIST_TIMEOUT_MS/);
+  });
+
   test("msUntilNextMark aligns to interval", () => {
     expect(msUntilNextMark(1_000, 300_000)).toBe(299_000);
     expect(msUntilNextMark(300_000, 300_000)).toBe(300_000);
