@@ -28,17 +28,25 @@ export function socksDial(proxy: { host: string; port: number } = { host: "127.0
   };
 }
 
+const CHUNK_SIZE = /^[0-9a-fA-F]{1,8}$/;
+
 export function decodeChunked(buf: Buffer): Buffer {
   const out: Buffer[] = [];
   let i = 0;
   for (;;) {
     const nl = buf.indexOf("\r\n", i);
-    if (nl < 0) throw new Error("bad chunked body");
-    const size = parseInt(buf.subarray(i, nl).toString("latin1").split(";")[0]!.trim(), 16);
-    if (Number.isNaN(size)) throw new Error("bad chunk size");
+    if (nl < 0) throw new Error("bad chunked body: missing terminator");
+    const token = buf.subarray(i, nl).toString("latin1").split(";")[0]!.trim();
+    if (!CHUNK_SIZE.test(token)) throw new Error("bad chunk size");
+    const size = parseInt(token, 16);
     if (size === 0) return Buffer.concat(out);
-    out.push(buf.subarray(nl + 2, nl + 2 + size));
-    i = nl + 2 + size + 2;
+    const dataStart = nl + 2;
+    const dataEnd = dataStart + size;
+    if (dataEnd + 2 > buf.length || buf[dataEnd] !== 0x0d || buf[dataEnd + 1] !== 0x0a) {
+      throw new Error("truncated chunk");
+    }
+    out.push(buf.subarray(dataStart, dataEnd));
+    i = dataEnd + 2;
   }
 }
 

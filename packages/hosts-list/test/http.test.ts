@@ -83,6 +83,24 @@ describe("decodeChunked", () => {
   test("throws on garbage", () => {
     expect(() => decodeChunked(Buffer.from("zz\r\nabc"))).toThrow();
   });
+  test("throws on a negative chunk size instead of looping", () => {
+    expect(() => decodeChunked(Buffer.from("3\r\nabc\r\n-6\r\nxx\r\n0\r\n\r\n"))).toThrow(/chunk size/);
+  });
+  test("throws on a 0x-prefixed chunk size", () => {
+    expect(() => decodeChunked(Buffer.from("0x3\r\nabc\r\n0\r\n\r\n"))).toThrow(/chunk size/);
+  });
+  test("throws on trailing garbage in a chunk size", () => {
+    expect(() => decodeChunked(Buffer.from("3zz\r\nabc\r\n0\r\n\r\n"))).toThrow(/chunk size/);
+  });
+  test("throws when chunk data is not followed by CRLF", () => {
+    expect(() => decodeChunked(Buffer.from("3\r\nabcXY\r\n0\r\n\r\n"))).toThrow(/truncated chunk/);
+  });
+  test("throws on a body cut off mid-chunk", () => {
+    expect(() => decodeChunked(Buffer.from("a\r\nabc"))).toThrow();
+  });
+  test("throws when the terminating chunk is missing", () => {
+    expect(() => decodeChunked(Buffer.from("3\r\nabc\r\n"))).toThrow();
+  });
 });
 
 describe("tcpReachable", () => {
