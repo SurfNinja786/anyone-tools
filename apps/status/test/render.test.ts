@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, readdir } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { escapeHtml, renderHtml, renderJson, writeAtomic, type PageModel } from "../src/render";
@@ -76,6 +76,50 @@ describe("render", () => {
   test("html shows offline banner", () => {
     const html = renderHtml({ ...model, checkerState: "offline", offlineSince: Date.UTC(2026, 10, 27, 10, 0) });
     expect(html).toContain("Checker offline since 2026-11-27 10:00 UTC");
+  });
+
+  test("percentages never round up to 100%", () => {
+    const html = renderHtml({
+      ...model,
+      sites: [{ ...model.sites[0]!, stats: { ...model.sites[0]!.stats, uptime24h: 0.9996, uptime7d: 1 } }],
+    });
+    expect(html).toContain("<td>99.9%</td>");
+    expect(html).not.toContain("100.0%");
+    expect(html).toContain("<td>100%</td>");
+  });
+
+  test("html has a restrictive Content-Security-Policy", () => {
+    expect(renderHtml(model)).toContain(
+      `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`,
+    );
+  });
+
+  test("concurrent writeAtomic calls for one name all resolve and leave no temp files", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "status-"));
+    const inputs = Array.from({ length: 10 }, (_, i) => `content-${i}-${"x".repeat(10_000)}`);
+    await Promise.all(inputs.map((c) => writeAtomic(dir, "status.json", c)));
+    expect(inputs).toContain(await readFile(join(dir, "status.json"), "utf8"));
+    expect(await readdir(dir)).toEqual(["status.json"]);
+  });
+
+  test.skipIf(process.getuid?.() === 0)("writeAtomic into a read-only dir rejects and leaves no temp file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "status-"));
+    await chmod(dir, 0o500);
+    try {
+      await expect(writeAtomic(dir, "status.json", "{}")).rejects.toThrow();
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  test("writeAtomic removes its temp file when the rename fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "status-"));
+    // A non-empty directory at the target name makes rename() fail after the temp file is written.
+    await mkdir(join(dir, "status.json"));
+    await writeFile(join(dir, "status.json", "keep"), "x");
+    await expect(writeAtomic(dir, "status.json", "{}")).rejects.toThrow();
+    expect(await readdir(dir)).toEqual(["status.json"]);
   });
 
   test("writeAtomic writes file and leaves no temp files", async () => {

@@ -1,4 +1,4 @@
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DOMAIN_PATTERN } from "@anyone-tools/hosts-list";
 import type { SiteStats } from "./stats";
@@ -22,7 +22,12 @@ export interface PageModel {
 
 const iso = (t: number | null) => (t === null ? null : new Date(t).toISOString());
 const human = (t: number | null) => (t === null ? "never" : `${new Date(t).toISOString().slice(0, 16).replace("T", " ")} UTC`);
-const pct = (v: number | null) => (v === null ? "—" : `${(v * 100).toFixed(v === 1 ? 0 : 1)}%`);
+/** Truncates, never rounds up: 0.9996 is 99.9%, and only exactly 1 is 100%. */
+const pct = (v: number | null) => {
+  if (v === null) return "—";
+  if (v === 1) return "100%";
+  return `${(Math.floor(v * 1000) / 10).toFixed(1)}%`;
+};
 
 export function escapeHtml(s: string): string {
   return s
@@ -105,6 +110,7 @@ export function renderHtml(m: PageModel): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Anyone Network Status</title>
 <style>
 :root{--bg:#fff;--fg:#111;--muted:#666;--line:#e5e5e5;--up:#1a7f37;--down:#cf222e;--part:#bf8700;--none:#d0d7de}
@@ -138,7 +144,12 @@ ${sites.map(row).join("\n")}
 
 export async function writeAtomic(dir: string, name: string, content: string): Promise<void> {
   await mkdir(dir, { recursive: true });
-  const tmp = join(dir, `.${name}.${process.pid}.tmp`);
-  await writeFile(tmp, content, "utf8");
-  await rename(tmp, join(dir, name));
+  const tmp = join(dir, `.${name}.${process.pid}.${crypto.randomUUID()}.tmp`);
+  try {
+    await writeFile(tmp, content, "utf8");
+    await rename(tmp, join(dir, name));
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => {}); // keep the original error
+    throw e;
+  }
 }
