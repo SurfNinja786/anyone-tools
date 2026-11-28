@@ -14,6 +14,8 @@ export interface VerifiedHostsList {
   dropped: HostEntry[];
 }
 
+const MAX_FUTURE_SKEW_MS = 5 * 60_000;
+const MAX_WINDOW_MS = 7 * 86_400_000;
 const SIGNATURE_PREFIX = utf8("anyone-hosts-signature");
 
 export function verifyHostsDocument(
@@ -38,6 +40,13 @@ export function verifyHostsDocument(
     ok = false;
   }
   if (!ok) throw new HostsListError("signature", "Ed25519 signature invalid");
+
+  if (doc.published.getTime() > opts.now.getTime() + MAX_FUTURE_SKEW_MS) {
+    throw new HostsListError("bounds", `published is in the future: ${doc.published.toISOString()}`);
+  }
+  if (doc.validUntil.getTime() - doc.published.getTime() > MAX_WINDOW_MS) {
+    throw new HostsListError("bounds", "validity window exceeds 7 days");
+  }
 
   if (doc.validUntil.getTime() <= opts.now.getTime()) {
     throw new HostsListError("expired", `list expired at ${doc.validUntil.toISOString()}`);

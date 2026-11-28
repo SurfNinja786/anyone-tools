@@ -1,4 +1,4 @@
-export type HostsListErrorCode = "parse" | "signer" | "digest" | "signature" | "expired" | "fetch";
+export type HostsListErrorCode = "parse" | "signer" | "digest" | "signature" | "bounds" | "expired" | "fetch";
 
 export class HostsListError extends Error {
   constructor(
@@ -11,4 +11,4 @@ export class HostsListError extends Error {
 }
 
 /** Codes that mean the list may have been tampered with. Log these loudly. */
-export const TAMPER_CODES: readonly HostsListErrorCode[] = ["signer", "digest", "signature"];
+export const TAMPER_CODES: readonly HostsListErrorCode[] = ["signer", "digest", "signature", "bounds"];

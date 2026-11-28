@@ -13,6 +13,7 @@ const SEVERITY: Record<HostsListErrorCode, number> = {
   signature: 3,
   digest: 3,
   signer: 3,
+  bounds: 3,
   parse: 2,
   expired: 1,
   fetch: 0,

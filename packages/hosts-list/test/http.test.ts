@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:http";
+import { Duplex } from "node:stream";
 import net, { type AddressInfo } from "node:net";
 import { decodeChunked, httpGet, type Dial } from "../src/http";
 
@@ -68,6 +69,18 @@ describe("httpGet", () => {
     await expect(
       httpGet(direct, "x.anyone", "/big", { timeoutMs: 2000, readBody: true, maxBodyBytes: 1000 }),
     ).rejects.toThrow(/too large/);
+  });
+
+  test("an error emitted before httpGet attaches its handler rejects, not crashes", async () => {
+    const early: Dial = async () => {
+      const sock = new Duplex({ read() {}, write: (_c, _e, cb) => cb() }) as unknown as net.Socket;
+      // Land in the microtask window after the dial resolves but before httpGet resumes.
+      void Promise.resolve()
+        .then(() => {})
+        .then(() => sock.emit("error", new Error("early boom")));
+      return sock;
+    };
+    await expect(httpGet(early, "x.anyone", "/", { timeoutMs: 2000, readBody: false })).rejects.toThrow(/early boom/);
   });
 
   test("dial failure rejects", async () => {

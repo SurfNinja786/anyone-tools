@@ -61,8 +61,16 @@ const HEADER_END = Buffer.from("\r\n\r\n");
 /** Slack for chunk framing on top of maxBodyBytes while a chunked body is still encoded. */
 const CHUNK_FRAMING_SLACK = 65_536;
 
-function dialWithin(p: Promise<Socket>, ms: number, host: string): Promise<Socket> {
-  return new Promise((resolve, reject) => {
+interface Dialed {
+  socket: Socket;
+  /** An error emitted before the caller attached its own handler, if any. */
+  early: Error | null;
+  /** Removes the temporary guard listener. Call after attaching the real error handler. */
+  release: () => void;
+}
+
+function dialWithin(p: Promise<Socket>, ms: number, host: string): Promise<Dialed> {
+  return new Promise<Dialed>((resolve, reject) => {
     let timedOut = false;
     const t = setTimeout(() => {
       timedOut = true;
@@ -73,7 +81,16 @@ function dialWithin(p: Promise<Socket>, ms: number, host: string): Promise<Socke
         if (timedOut) socket.destroy();
         else {
           clearTimeout(t);
-          resolve(socket);
+          const dialed: Dialed = {
+            socket,
+            early: null,
+            release: () => socket.off("error", guard),
+          };
+          const guard = (e: Error) => {
+            dialed.early = e;
+          };
+          socket.on("error", guard);
+          resolve(dialed);
         }
       },
       (e) => {
@@ -95,7 +112,8 @@ export async function httpGet(dial: Dial, host: string, path: string, opts: Http
   const started = performance.now();
   const deadline = started + opts.timeoutMs;
   const elapsed = () => Math.round(performance.now() - started);
-  const socket = await dialWithin(dial(host, 80, opts.timeoutMs), opts.timeoutMs, host);
+  const dialed = await dialWithin(dial(host, 80, opts.timeoutMs), opts.timeoutMs, host);
+  const { socket } = dialed;
   const remaining = Math.max(1, deadline - performance.now());
 
   return new Promise<HttpResult>((resolve, reject) => {
@@ -203,6 +221,8 @@ export async function httpGet(dial: Dial, host: string, path: string, opts: Http
     });
 
     socket.on("error", (e) => finish(e));
+    dialed.release();
+    if (dialed.early) return finish(dialed.early);
 
     socket.write(
       `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\nConnection: close\r\n\r\n`,

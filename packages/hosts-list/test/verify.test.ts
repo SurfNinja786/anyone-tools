@@ -122,4 +122,24 @@ describe("verifyHostsDocument", () => {
     expect(Array.from(doc.signature)).toEqual(Array.from(bogus));
     expect(code(() => verifyHostsDocument(doc, { pinnedSigners: LIVE_SIGNERS, now: BEFORE_EXPIRY }))).toBe("signature");
   });
+
+  test("rejects a list published in the future (bounds)", () => {
+    const { text, signer } = makeSignedDoc({
+      mappings: [`good.anyone ${VALID_ADDR}`],
+      published: new Date("2026-11-27T13:00:00Z"),
+      validUntil: new Date("2026-11-28T00:00:00Z"),
+    });
+    const doc = parseHostsDocument(text);
+    expect(code(() => verifyHostsDocument(doc, { pinnedSigners: [signer], now: new Date("2026-11-27T12:00:00Z") }))).toBe("bounds");
+  });
+
+  test("rejects a validity window over 7 days (bounds)", () => {
+    const { text, signer } = makeSignedDoc({
+      mappings: [`good.anyone ${VALID_ADDR}`],
+      published: new Date("2026-11-27T00:00:00Z"),
+      validUntil: new Date("2026-12-05T00:00:00Z"),
+    });
+    const doc = parseHostsDocument(text);
+    expect(code(() => verifyHostsDocument(doc, { pinnedSigners: [signer], now: new Date("2026-11-27T12:00:00Z") }))).toBe("bounds");
+  });
 });
