@@ -9,7 +9,7 @@ import { PATHS, STATE_LOCK } from "../paths";
 import { Rollback } from "../rollback";
 import { TEMPLATE_NAMES, writeTemplate, type TemplateName } from "../site/templates";
 import { loadState, RESTART_BACKOFF_INITIAL_MS, updateState, type HostState } from "../state";
-import { readTextIfExists, run } from "../sys";
+import { isNotFound, readTextIfExists, run } from "../sys";
 import { applyAnonrc, blockPort, hasBlock, removeBlock, restoreAnonrc, unapplyAnonrc } from "../system/anonrc";
 import { checkAnonVersion, detect } from "../system/detect";
 import { choosePort, defaultSiteEnabled, existingSitePort, foreignNginxSite, installNginxSite, undoNginx } from "../system/nginx";
@@ -38,6 +38,8 @@ export const TMUX_HINT =
 
 const HOSTNAME_WAIT_MS = 2 * 60_000;
 const HOSTNAME_POLL_MS = 2_000;
+/** A hostname file is 63 bytes (56 + ".anyone" + newline). */
+const HOSTNAME_MAX_BYTES = 256;
 const SITE_WAIT_MS = 5 * 60_000;
 const SITE_POLL_MS = 15_000;
 const DEFAULT_TITLE = "My .anyone site";
@@ -49,11 +51,25 @@ export class SetupError extends Error {
   }
 }
 
+/** The hostname file anon wrote, or null while it does not exist yet. Never followed through a link; at most 256 bytes. */
+async function readHostname(ctx: Ctx): Promise<string | null> {
+  try {
+    return new TextDecoder().decode(await ctx.sys.readFileNoFollow(PATHS.hsHostname, { maxBytes: HOSTNAME_MAX_BYTES })).trim();
+  } catch (e) {
+    if (isNotFound(e)) return null;
+    const code = (e as { code?: unknown }).code;
+    throw new SetupError(
+      `could not read ${PATHS.hsHostname} (${typeof code === "string" ? code : describeError(e)}): it must be a small regular file written by anon. ` +
+        `Move it away and run setup again.`,
+    );
+  }
+}
+
 /** anon writes the hostname file shortly after it starts with the new HiddenServiceDir. */
 async function waitForHostname(ctx: Ctx): Promise<string> {
   const start = ctx.monotonicNow();
   for (;;) {
-    const address = (await readTextIfExists(ctx.sys, PATHS.hsHostname))?.trim();
+    const address = await readHostname(ctx);
     if (address && isValidAddress(address)) return address;
     if (address) {
       throw new SetupError(`${PATHS.hsHostname} does not hold a valid .anyone address ("${address.slice(0, 80)}"); anon may be older than 0.4.10.2`);

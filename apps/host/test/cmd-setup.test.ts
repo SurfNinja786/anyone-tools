@@ -28,6 +28,8 @@ interface MachineOpts {
   nginxTest?: number;
   osRelease?: string;
   failTimer?: boolean;
+  /** How anon's restart leaves the hostname file: a symlink to an address file, or 300 bytes. */
+  hostnameAs?: "link" | "big";
 }
 function machine(opts: MachineOpts = {}) {
   const sys = new FakeSys().seedFile(PATHS.osRelease, opts.osRelease ?? NOBLE);
@@ -39,7 +41,11 @@ function machine(opts: MachineOpts = {}) {
     }
     if (cmd === PATHS.anonBin && args[0] === "--version") return { code: 0, stdout: "Anon version 0.4.10.2-live.\n", stderr: "" };
     if (cmd === "systemctl" && args[0] === "restart" && args[1] === "anon@default" && (opts.createsHostname ?? true)) {
-      sys.seedFile(PATHS.hsHostname, `${ADDRESS}\n`, 0o600);
+      if (opts.hostnameAs === "link") {
+        sys.seedFile("/tmp/elsewhere", `${ADDRESS}\n`, 0o644);
+        sys.seedLink(PATHS.hsHostname, "/tmp/elsewhere");
+      } else if (opts.hostnameAs === "big") sys.seedFile(PATHS.hsHostname, `${ADDRESS}${" ".repeat(300)}\n`, 0o600);
+      else sys.seedFile(PATHS.hsHostname, `${ADDRESS}\n`, 0o600);
     }
     if (cmd === "nginx" && args[0] === "-t") return { code: opts.nginxTest ?? 0, stdout: "", stderr: "nginx: [emerg] test failed" };
     if (opts.failTimer && cmd === "systemctl" && args[0] === "enable" && args[1] === "--now") return { code: 1, stdout: "", stderr: "Failed to enable unit" };
@@ -189,6 +195,22 @@ describe("setup", () => {
     expect(err).toContain("Rolled back: nginx default site, nginx site, anon config");
     expect(err).toContain("Running setup again is safe");
     expect(await sys.exists(WATCHDOG_LOCK)).toBe(false);
+  });
+
+  test("the hostname file is read without following a symlink (final review M2)", async () => {
+    const sys = machine({ hostnameAs: "link" });
+    const t = makeCtx({ sys, net: keyNet() });
+    expect(await setup(t.ctx, yes)).toBe(1);
+    expect(t.err.join("\n")).toContain(`could not read ${PATHS.hsHostname}`);
+    expect(t.err.join("\n")).toContain("ELOOP");
+    expect((await loadState(sys)).address).toBeNull();
+  });
+
+  test("a hostname file over 256 bytes is refused (final review M2)", async () => {
+    const sys = machine({ hostnameAs: "big" });
+    const t = makeCtx({ sys, net: keyNet() });
+    expect(await setup(t.ctx, yes)).toBe(1);
+    expect(t.err.join("\n")).toContain("EFBIG");
   });
 
   test("no hostname within 2 minutes: rolls back anon and nginx and points at the journal", async () => {
