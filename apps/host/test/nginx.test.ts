@@ -23,6 +23,9 @@ describe("nginxSiteConfig", () => {
   test("privacy settings", () => {
     expect(conf).toContain("server_tokens off;");
     expect(conf).toContain("access_log off;");
+    // Final review M5: request errors (which name the path a visitor asked for) are not logged; crit and worse still are.
+    expect(conf).toContain("error_log /var/log/nginx/error.log crit;");
+    expect(conf).toContain("log_not_found off;");
     expect(conf).toContain('add_header Referrer-Policy "no-referrer" always;');
     expect(conf).toContain('add_header X-Content-Type-Options "nosniff" always;');
   });

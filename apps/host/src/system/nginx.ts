@@ -13,8 +13,9 @@ export class NginxError extends Error {
 }
 
 /**
- * The one server block. It listens on 127.0.0.1 only: anon is the only client. No access log;
- * hidden-service visitors all arrive from 127.0.0.1, but request paths and times are still not kept.
+ * The one server block. It listens on 127.0.0.1 only: anon is the only client. No access log, and
+ * the error log only at crit: hidden-service visitors all arrive from 127.0.0.1, but request paths
+ * and times are still not kept.
  */
 export function nginxSiteConfig(port: number): string {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
@@ -29,6 +30,8 @@ server {
 
     server_tokens off;
     access_log off;
+    # Only critical errors for this site: ordinary request errors would record the paths visitors ask for.
+    error_log /var/log/nginx/error.log crit;
     log_not_found off;
 
     add_header Referrer-Policy "no-referrer" always;

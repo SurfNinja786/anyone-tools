@@ -65,7 +65,8 @@ anyone-host sends no usage statistics ("telemetry") anywhere.
   or with settings that make hidden services non-anonymous, because either would reveal where
   the site is.
 - `nginx` listens only on 127.0.0.1 (this machine), sends no version number, keeps no access
-  log, and tells browsers not to pass on where visitors came from (`Referrer-Policy:
+  log, writes only critical errors to its error log (ordinary errors would record which pages
+  visitors asked for), and tells browsers not to pass on where visitors came from (`Referrer-Policy:
   no-referrer`).
 - Setup offers to turn off nginx's default page, which would otherwise be open to the internet
   on port 80.
