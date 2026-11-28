@@ -131,7 +131,7 @@ async function round(d: RoundDeps, now: number): Promise<PageModel> {
     d.db.syncSites(list.entries, now);
     if (list.dropped.length) {
       const names = JSON.stringify(list.dropped.map((e) => e.domain)).slice(0, 500);
-      d.log("warn", `dropped malformed entries: ${names}`);
+      d.log("warn", `dropped malformed or duplicate entries: ${names}`);
     }
     entries = list.entries;
   } catch (e) {

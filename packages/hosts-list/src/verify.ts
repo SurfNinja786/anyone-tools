@@ -61,8 +61,12 @@ export function verifyHostsDocument(
 
   const entries: HostEntry[] = [];
   const dropped: HostEntry[] = [];
+  // A domain maps to one site: the first valid line for it wins, later lines are dropped.
+  const seen = new Set<string>();
   for (const e of doc.entries) {
-    (DOMAIN_PATTERN.test(e.domain) && isValidAddress(e.address) ? entries : dropped).push(e);
+    const keep = DOMAIN_PATTERN.test(e.domain) && isValidAddress(e.address) && !seen.has(e.domain);
+    if (keep) seen.add(e.domain);
+    (keep ? entries : dropped).push(e);
   }
   return { published: doc.published, validUntil: doc.validUntil, signer: doc.signer, entries, dropped };
 }

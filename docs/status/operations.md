@@ -59,7 +59,7 @@ Every line starts with a timestamp and a level (`INFO`, `WARN` or `ERROR`).
 - **`anon SOCKS port unreachable; skipping round`**: the Anyone client isn't running or isn't listening on port 9050. Check `systemctl status anon@default`, then check `/etc/anon/anonrc` still has `SocksPort 127.0.0.1:9050` (see "The Anyone client's config" above).
 - **`list fetch and all probes failed; treating anon client as not bootstrapped`**: the client's port is open, but nothing gets through, which usually means anon is still connecting after a restart. If it lasts more than a few rounds, restart anon.
 - **`stored last_good_list is corrupt (...); deleted it`**: the saved copy of the last good list was damaged and has been thrown away. The checker fetches a new one on its next round, so this fixes itself. If it keeps happening, the database file may be damaged: see "Reset the database" below.
-- **`dropped malformed entries: [...]`**: the list contained some entries that aren't valid site addresses; they were skipped. Harmless.
+- **`dropped malformed or duplicate entries: [...]`**: the list contained some entries that aren't valid site addresses, or a name listed more than once (the first line for a name is kept); they were skipped. Harmless.
 - **`round failed: ...`**: something unexpected went wrong in one round. The checker carries on with the next round. If it repeats every round, save the log lines and report it.
 
 ## Exit codes: when the checker stops by itself

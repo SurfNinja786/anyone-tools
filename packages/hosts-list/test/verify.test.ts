@@ -62,6 +62,24 @@ describe("verifyHostsDocument", () => {
     expect(v.dropped.map((d) => d.domain).sort()).toEqual(["bad.anyone", "wrongtld.com"]);
   });
 
+  test("keeps the first occurrence of a duplicate domain and drops the rest", () => {
+    const OTHER_ADDR = "2ddeukfs4rfnnmzm2dvjgnqui5labcyzgxzpdyfrkfcwfyd6hgw323ad.anyone";
+    const { text, signer } = makeSignedDoc({
+      // makeSignedDoc sorts the block, so the OTHER_ADDR line comes first.
+      mappings: [`dup.anyone ${VALID_ADDR}`, `dup.anyone ${OTHER_ADDR}`, `solo.anyone ${VALID_ADDR}`],
+      published: new Date("2026-11-27T00:00:00Z"),
+      validUntil: new Date("2026-11-28T00:00:00Z"),
+    });
+    const doc = parseHostsDocument(text);
+    expect(doc.entries[0]).toEqual({ domain: "dup.anyone", address: OTHER_ADDR });
+    const v = verifyHostsDocument(doc, { pinnedSigners: [signer], now: new Date("2026-11-27T12:00:00Z") });
+    expect(v.entries).toEqual([
+      { domain: "dup.anyone", address: OTHER_ADDR },
+      { domain: "solo.anyone", address: VALID_ADDR },
+    ]);
+    expect(v.dropped).toEqual([{ domain: "dup.anyone", address: VALID_ADDR }]);
+  });
+
   test("drops domains that do not match the strict DNS pattern", () => {
     const long254 = `${"a".repeat(63)}.`.repeat(3) + `${"b".repeat(55)}.anyone`;
     const long253 = `${"a".repeat(63)}.`.repeat(3) + `${"b".repeat(54)}.anyone`;
