@@ -118,9 +118,17 @@ apps/host/
 - **`watchdog.ts`:** fetches the site's own address through SOCKS
   (`127.0.0.1:9050`), reads the status line and nothing else, and records the
   result in state.
-- **`alerts.ts`:** posts to `https://ntfy.sh/<topic>` through SOCKS, so the
-  alert does not reveal the server's IP. The topic is 24 random characters
-  generated at opt-in. Alerts are off by default.
+- **`alerts.ts`:** posts to an ntfy server. Alerts are off by default.
+  - **Default server: `https://ntfy.sh`, sent directly over normal HTTPS.**
+    Revised 2026-11-28: the Anyone network's consensus currently has no exit
+    relays ("Anon can only build internal paths"), so clearnet services cannot
+    be reached through it. Setup shows this warning before enabling: "ntfy.sh
+    will see this server's IP address. Visitors to your site still cannot."
+  - **Custom server URL** (`--server`): if its host ends in `.anyone`, the
+    alert is sent through SOCKS over plain HTTP to the hidden service, so the
+    IP stays hidden. Any other host is sent directly over HTTPS, with the
+    same warning.
+  - The topic is 24 random characters generated at opt-in.
 - **`state.ts`:** stores everything in `/etc/anyone-host/config.json` (mode
   0600): the onion address, the port, the name, the alerts topic, and the last
   watchdog results.
@@ -170,7 +178,7 @@ Every 10 minutes:
 The tool only contacts:
 - Anyone's apt repository (during setup)
 - GitHub Releases (only during `update`)
-- ntfy.sh, over SOCKS (only when alerts are on)
+- the ntfy server (only when alerts are on): directly over HTTPS, or over SOCKS when the server is a `.anyone` address
 - the hosts-list signers and the site itself, over SOCKS
 
 It sends no telemetry.
