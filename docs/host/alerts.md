@@ -17,7 +17,9 @@ the Anyone network, like a visitor would. If the site does not answer, it finds 
   restarts anon.
 - **The network is fine:** it restarts anon and nginx.
 
-After a restart it waits 2 minutes and checks again. Only if the site is **still** down does it
+Before each restart it checks that program's settings files (`nginx -t`, and anon's own check),
+and does not restart a program whose settings are broken: the restart would stop it instead of
+fixing it. After a restart it waits 2 minutes and checks again. Only if the site is **still** down does it
 send an alert. Two limits keep it calm:
 
 - It restarts at most once every 30 minutes. If restarts do not help, the wait doubles each time,

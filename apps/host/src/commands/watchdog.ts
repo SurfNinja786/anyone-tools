@@ -2,7 +2,10 @@ import { DOWN_ALERT, sendAlert } from "../alerts";
 import { describeError, type Command } from "../cli";
 import { requireRoot, type Ctx } from "../context";
 import { loadState, updateStateIfExists, type HostState } from "../state";
-import { restartUnit } from "../system/systemd";
+import { PATHS } from "../paths";
+import { type Sys } from "../sys";
+import { VERIFY_ARGS } from "../system/anonrc";
+import { ANON_UNIT, restartUnit } from "../system/systemd";
 import { runWatchdog, withWatchdogLock, type WatchdogRun } from "../watchdog";
 
 /**
@@ -14,6 +17,22 @@ export const watchdogCommand: Command = async (ctx) => {
   requireRoot(ctx);
   return (await withWatchdogLock(ctx.sys, ctx.log, () => runOnce(ctx))) ?? 0;
 };
+
+/**
+ * The watchdog's check before a restart (final review I1): `anon … --verify-config` for
+ * anon@default, `nginx -t` for nginx, the same checks setup and uninstall run. Null when the
+ * config is valid, else a one-line reason.
+ */
+export async function configProblem(sys: Sys, unit: string, timeoutMs: number): Promise<string | null> {
+  const check =
+    unit === ANON_UNIT ? { cmd: PATHS.anonBin, args: VERIFY_ARGS } : unit === "nginx" ? { cmd: "nginx", args: ["-t"] } : null;
+  if (!check) return `no config check is known for ${unit}`;
+  const r = await sys.exec(check.cmd, check.args, { timeoutMs });
+  if (r.timedOut) return `${check.cmd} ${check.args.at(-1)} timed out after ${timeoutMs} ms`;
+  if (r.code === 0) return null;
+  const why = (r.stderr || r.stdout).trim().split("\n").slice(-3).join(" ").slice(0, 300);
+  return `${check.cmd} ${check.args.at(-1)} failed with exit ${r.code}${why ? `: ${why}` : ""}`;
+}
 
 async function runOnce(ctx: Ctx): Promise<number> {
   let state: HostState;
@@ -35,6 +54,7 @@ async function runOnce(ctx: Ctx): Promise<number> {
         probe: () => ctx.anyone.probe(address),
         networkCheck: () => ctx.anyone.networkCheck(),
         restart: (u, ms) => restartUnit(ctx.sys, u, ms),
+        checkConfig: (u, ms) => configProblem(ctx.sys, u, ms),
         sleep: ctx.sleep,
         now: () => ctx.sys.now(),
         log: ctx.log,

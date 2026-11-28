@@ -176,6 +176,14 @@ anon looked exactly like a network outage, and restarts had no backoff):
    the site has stayed up for a whole backoff window, so a site that flaps
    (recovers after each restart, then fails again) is not restarted every run.
    A skipped restart still gets the re-check and the alert logic.
+   Before each restart, the unit's config on disk is checked (revised
+   2026-11-28, final review): `anon … --verify-config` before restarting
+   `anon@default`, `nginx -t` before restarting nginx, as setup and uninstall
+   do. A unit whose config is invalid is not restarted (a restart would stop it,
+   and nginx for every site on the machine); the watchdog logs "config invalid,
+   not restarting <unit>: <reason>". The other unit is still restarted. If no
+   unit is restarted, the run continues like a skipped restart: no wait, the
+   re-check, then the alert logic.
 5. If the site is still down and alerts are on, send an ntfy alert. Send at most
    one alert per 6 hours.
 

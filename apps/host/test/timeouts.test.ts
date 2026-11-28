@@ -82,13 +82,13 @@ describe("explicit short timeouts", () => {
       SOCKS_CHECK_TIMEOUT_MS + // local client: anon's SOCKS port
       TIMEOUTS.systemctlQuery + execOverrun + // local client: systemctl is-active anon@default
       LIVE_SIGNERS.length * LIST_TIMEOUT_MS + // hosts list, each signer in turn
-      RESTART_UNITS.reduce((t, u) => t + u.timeoutMs + execOverrun, 0) + // restart anon@default, then nginx
+      RESTART_UNITS.reduce((t, u) => t + u.checkTimeoutMs + execOverrun + u.timeoutMs + execOverrun, 0) + // check, then restart: anon@default, then nginx
       RECHECK_DELAY_MS + // wait before the re-check
       PROBE_ATTEMPTS * SITE_TIMEOUT_MS + // re-check, one retry
       ALERT_ATTEMPTS * Math.max(HTTPS_TIMEOUT_MS, SOCKS_TIMEOUT_MS) + // alert, one retry
       DEFAULT_LOCK_TIMEOUT_MS; // STATE_LOCK wait for the final save
     expect(sum).toBe(WATCHDOG_WORST_CASE_MS);
-    expect(WATCHDOG_WORST_CASE_MS).toBe(826_000);
+    expect(WATCHDOG_WORST_CASE_MS).toBe(928_000);
     expect(DEFAULT_KILL_GRACE_MS).toBe(5_000);
   });
 });

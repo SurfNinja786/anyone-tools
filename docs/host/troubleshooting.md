@@ -57,6 +57,11 @@ It checks your site through the Anyone network, like a visitor would, so it can 
    - **"not restarting: the last restart was"**: it restarted recently, so it waits (30 minutes
      at first, doubling up to 4 hours while restarts do not help). This stops a broken site from
      being restarted over and over.
+   - **"config invalid, not restarting"**: before restarting anon or nginx, the watchdog checks
+     its settings files, and these were rejected. A restart would have stopped that program for
+     good (for nginx: every site on this machine), so it left it running and did not restart it.
+     The reason follows in the line. Check by hand with `sudo nginx -t`, or for anon with
+     `journalctl -u anon@default -n 50`, fix the file, then wait for the next check.
    - **"site recovered"**: it fixed itself.
    - **"still down after restarting"**: the restart did not help. Look at the anon and nginx
      logs below.

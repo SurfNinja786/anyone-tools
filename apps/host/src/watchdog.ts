@@ -38,10 +38,12 @@ export interface RestartUnit {
   /** How logs and the recorded detail name it. */
   label: string;
   timeoutMs: number;
+  /** Deadline of the config check run before each restart (anon --verify-config, nginx -t). */
+  checkTimeoutMs: number;
 }
 
-const ANON: RestartUnit = { unit: ANON_UNIT, label: "anon", timeoutMs: TIMEOUTS.restartUnit };
-const NGINX: RestartUnit = { unit: "nginx", label: "nginx", timeoutMs: TIMEOUTS.nginxReload };
+const ANON: RestartUnit = { unit: ANON_UNIT, label: "anon", timeoutMs: TIMEOUTS.restartUnit, checkTimeoutMs: TIMEOUTS.verifyConfig };
+const NGINX: RestartUnit = { unit: "nginx", label: "nginx", timeoutMs: TIMEOUTS.nginxReload, checkTimeoutMs: TIMEOUTS.nginxTest };
 /** Restarted in this order when the site is down but the network is fine (in the worst-case sum). */
 export const RESTART_UNITS: readonly RestartUnit[] = [ANON, NGINX];
 
@@ -52,6 +54,12 @@ export interface WatchdogDeps {
   networkCheck: () => Promise<NetworkCheck>;
   /** `systemctl restart <unit>` with this deadline. A timeout must throw (run's ExecError does). */
   restart: (unit: string, timeoutMs: number) => Promise<void>;
+  /**
+   * Checks the unit's config on disk before it is restarted: null when valid, else the reason. A
+   * restart onto a config the program rejects would stop it (nginx for every site on the machine).
+   * A check that throws counts as invalid.
+   */
+  checkConfig: (unit: string, timeoutMs: number) => Promise<string | null>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   log: (level: LogLevel, msg: string) => void;
@@ -121,7 +129,9 @@ const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
  * 3. Restart, unless the last restart was less than restartBackoffMs ago (30 min, doubled after
  *    each restart that did not help, at most 4 h; a restart that fixed the site keeps at least 30 min;
  *    reset only once the site has stayed up for a whole window). Wait 2 minutes after
- *    a restart, then fetch again (one retry). A skipped restart still gets the re-check.
+ *    a restart, then fetch again (one retry). A skipped restart still gets the re-check. Each
+ *    unit's config is checked first (anon --verify-config, nginx -t); a unit whose config is
+ *    invalid is not restarted, and if none is restarted the run goes on like a skipped restart.
  * 4. Still down and alerts on: alert, at most once per 6 hours. The alert settings are re-read
  *    first (deps.alertsNow), so an "alerts off" made during the run is respected.
  */
@@ -173,38 +183,61 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
 
   const restartAt = deps.now();
   const skip = within(restartAt, state.lastRestartAt, state.restartBackoffMs);
+  const restarted: RestartUnit[] = [];
+  const invalid: string[] = [];
   if (skip) {
     deps.log(
       "info",
       `not restarting: the last restart was ${minutes(restartAt - state.lastRestartAt!)} ago, and the wait between restarts is now ${minutes(state.restartBackoffMs)}`,
     );
   } else {
-    for (const { unit, timeoutMs } of units) {
+    for (const u of units) {
+      let problem: string | null;
       try {
-        await deps.restart(unit, timeoutMs);
+        problem = await deps.checkConfig(u.unit, u.checkTimeoutMs);
+      } catch (e) {
+        problem = message(e);
+      }
+      if (problem !== null) {
+        deps.log("error", `config invalid, not restarting ${u.unit}: ${problem}`);
+        invalid.push(u.label);
+        continue;
+      }
+      restarted.push(u); // counted even when the restart fails: it may have stopped the unit
+      try {
+        await deps.restart(u.unit, u.timeoutMs);
       } catch (e) {
         // A systemctl timeout arrives as ExecError "… timed out after N ms", so it is logged as such.
-        deps.log("error", `restarting ${unit} failed: ${message(e)}`);
+        deps.log("error", `restarting ${u.unit} failed: ${message(e)}`);
       }
     }
-    lastRestartAt = restartAt;
-    await deps.sleep(RECHECK_DELAY_MS);
+    if (restarted.length > 0) {
+      lastRestartAt = restartAt;
+      await deps.sleep(RECHECK_DELAY_MS);
+    }
   }
+  /** Nothing was restarted (backoff, or every config invalid): handled like a skipped restart. */
+  const noRestart = restarted.length === 0;
+  const invalidNote = invalid.length > 0 ? ` (config invalid: ${invalid.join(", ")}, not restarted)` : "";
 
   const second = await probeWithRetry(deps);
   if (second.up) {
     networkStreak = 0;
     // A restart that "fixed" the site keeps at least the initial backoff, so a site that recovers
     // after every restart and fails again by the next run is not restarted every 10 minutes.
-    if (skip) restartBackoffMs = stayedUp(deps.now(), state) ? 0 : state.restartBackoffMs;
+    if (noRestart) restartBackoffMs = stayedUp(deps.now(), state) ? 0 : state.restartBackoffMs;
     else restartBackoffMs = Math.max(state.restartBackoffMs, RESTART_BACKOFF_INITIAL_MS);
-    const how = skip ? "up again without a restart" : `up after restarting ${describeUnits(units)}`;
+    const how = noRestart ? `up again without a restart${invalidNote}` : `up after restarting ${describeUnits(restarted)}${invalidNote}`;
     deps.log("info", `site recovered: ${how}: ${second.detail}`);
     return done("recovered", `${how}: ${second.detail}`);
   }
-  if (!skip) restartBackoffMs = state.restartBackoffMs === 0 ? RESTART_BACKOFF_INITIAL_MS : Math.min(2 * state.restartBackoffMs, RESTART_BACKOFF_MAX_MS);
+  if (!noRestart) restartBackoffMs = state.restartBackoffMs === 0 ? RESTART_BACKOFF_INITIAL_MS : Math.min(2 * state.restartBackoffMs, RESTART_BACKOFF_MAX_MS);
 
-  const detail = skip ? `still down (restart skipped, backoff): ${second.detail}` : `still down after restarting ${describeUnits(units)}: ${second.detail}`;
+  const detail = skip
+    ? `still down (restart skipped, backoff): ${second.detail}`
+    : noRestart
+      ? `still down${invalidNote}: ${second.detail}`
+      : `still down after restarting ${describeUnits(restarted)}${invalidNote}: ${second.detail}`;
   deps.log("error", `site ${detail}`);
   let current: Pick<HostState, "alerts" | "lastAlertAt"> = state;
   if (deps.alertsNow) {

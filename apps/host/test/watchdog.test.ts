@@ -39,11 +39,14 @@ function world(opts: {
   alertFails?: boolean;
   restartFails?: boolean;
   restartTimesOut?: boolean;
+  /** Units whose config check fails, with the reason. */
+  badConfig?: Record<string, string>;
 }) {
   const probes = [...opts.probes];
   const events: string[] = [];
   const logs: { level: LogLevel; msg: string }[] = [];
   const restartTimeouts: number[] = [];
+  const checks: { unit: string; timeoutMs: number }[] = [];
   let t = opts.at ?? NOW;
   const deps: WatchdogDeps = {
     probe: async (): Promise<ProbeResult> => {
@@ -64,6 +67,10 @@ function world(opts: {
         throw new ExecError("systemctl restart anon@default", 124, "", true, timeoutMs);
       }
     },
+    checkConfig: async (unit, timeoutMs) => {
+      checks.push({ unit, timeoutMs });
+      return opts.badConfig?.[unit] ?? null;
+    },
     sleep: async (ms) => {
       events.push(`sleep:${ms}`);
       t += ms;
@@ -75,7 +82,7 @@ function world(opts: {
       if (opts.alertFails) throw new Error("connect ETIMEDOUT");
     },
   };
-  return { deps, events, logs, restartTimeouts };
+  return { deps, events, logs, restartTimeouts, checks };
 }
 
 const DOWN4 = [false, false, false, false];
@@ -147,8 +154,8 @@ describe("runWatchdog: the spec's four steps", () => {
   test("restarts use their own deadlines: 120 s for anon@default, 90 s for nginx", async () => {
     expect(PROBE_ATTEMPTS).toBe(2);
     expect(RESTART_UNITS).toEqual([
-      { unit: "anon@default", label: "anon", timeoutMs: TIMEOUTS.restartUnit },
-      { unit: "nginx", label: "nginx", timeoutMs: TIMEOUTS.nginxReload },
+      { unit: "anon@default", label: "anon", timeoutMs: TIMEOUTS.restartUnit, checkTimeoutMs: TIMEOUTS.verifyConfig },
+      { unit: "nginx", label: "nginx", timeoutMs: TIMEOUTS.nginxReload, checkTimeoutMs: TIMEOUTS.nginxTest },
     ]);
     const w = world({ probes: [false, false, true] });
     await runWatchdog(w.deps, st({ alerts: OFF }));
@@ -454,4 +461,70 @@ describe("alert settings re-read before alerting (M2)", () => {
 
 test("setup and uninstall wait for a running check longer than the unit can run (B11)", () => {
   expect(WATCHDOG_LOCK_WAIT_MS).toBe((WATCHDOG_TIMEOUT_START_MIN + 1) * 60_000);
+});
+
+describe("runWatchdog: config check before each restart (final review I1)", () => {
+  const restarts = (events: string[]) => events.filter((e) => e.startsWith("restart:"));
+
+  test("both configs valid: each is checked with its deadline, then both restart", async () => {
+    const w = world({ probes: [false, false, true] });
+    const r = await runWatchdog(w.deps, st());
+    expect(w.checks).toEqual([
+      { unit: "anon@default", timeoutMs: TIMEOUTS.verifyConfig },
+      { unit: "nginx", timeoutMs: TIMEOUTS.nginxTest },
+    ]);
+    expect(restarts(w.events)).toEqual(BOTH);
+    expect(r.result.outcome).toBe("recovered");
+  });
+
+  test("nginx config invalid: nginx is not restarted, anon still is", async () => {
+    const w = world({ probes: DOWN4, badConfig: { nginx: "nginx -t failed: unknown directive" } });
+    const r = await runWatchdog(w.deps, st());
+    expect(restarts(w.events)).toEqual(["restart:anon@default"]);
+    expect(w.logs.some((l) => l.msg === "config invalid, not restarting nginx: nginx -t failed: unknown directive")).toBe(true);
+    expect(w.events).toContain(`sleep:${RECHECK_DELAY_MS}`); // anon was restarted, so wait before the re-check
+    expect(w.events).toContain("alert");
+    expect(r.lastRestartAt).toBe(NOW);
+    expect(r.result.detail).toContain("still down after restarting anon");
+    expect(r.result.detail).toContain("config invalid: nginx");
+  });
+
+  test("anon config invalid: anon is not restarted", async () => {
+    const w = world({ probes: DOWN4, network: "local", badConfig: { "anon@default": "anon rejected anonrc" } });
+    const r = await runWatchdog(w.deps, st());
+    expect(restarts(w.events)).toEqual([]);
+    expect(w.logs.some((l) => l.msg === "config invalid, not restarting anon@default: anon rejected anonrc")).toBe(true);
+    // Like a skipped restart: no wait, the re-check and the alert still run, the backoff is unchanged.
+    expect(w.events.some((e) => e.startsWith("sleep:"))).toBe(false);
+    expect(w.events.filter((e) => e.startsWith("probe:")).length).toBe(4);
+    expect(w.events).toContain("alert");
+    expect(r.lastRestartAt).toBeNull();
+    expect(r.restartBackoffMs).toBe(0);
+    expect(r.result.outcome).toBe("down");
+  });
+
+  test("both invalid: nothing restarts; a site that comes back is recovered without a restart", async () => {
+    const w = world({ probes: [false, false, true], badConfig: { "anon@default": "bad", nginx: "bad" } });
+    const r = await runWatchdog(w.deps, st({ restartBackoffMs: RESTART_BACKOFF_INITIAL_MS, lastRestartAt: NOW - 3 * 3_600_000 }));
+    expect(restarts(w.events)).toEqual([]);
+    expect(r.result).toMatchObject({ outcome: "recovered" });
+    expect(r.result.detail).toContain("up again without a restart");
+  });
+
+  test("a check that throws counts as invalid", async () => {
+    const w = world({ probes: DOWN4 });
+    w.deps.checkConfig = async (unit) => {
+      if (unit === "nginx") throw new Error("spawn failed");
+      return null;
+    };
+    await runWatchdog(w.deps, st());
+    expect(restarts(w.events)).toEqual(["restart:anon@default"]);
+    expect(w.logs.some((l) => l.msg === "config invalid, not restarting nginx: spawn failed")).toBe(true);
+  });
+
+  test("the backoff window still comes first: no check runs for a skipped restart", async () => {
+    const w = world({ probes: DOWN4 });
+    await runWatchdog(w.deps, st({ lastRestartAt: NOW - 60_000, restartBackoffMs: RESTART_BACKOFF_INITIAL_MS }));
+    expect(w.checks).toEqual([]);
+  });
 });

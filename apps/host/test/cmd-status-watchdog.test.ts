@@ -3,9 +3,10 @@ import { LIVE_SIGNERS, type FetchedHostsList } from "@anyone-tools/hosts-list";
 import { DOWN_ALERT } from "../src/alerts";
 import { parseArgs } from "../src/cli";
 import { statusCommand } from "../src/commands/status";
-import { watchdogCommand } from "../src/commands/watchdog";
+import { configProblem, watchdogCommand } from "../src/commands/watchdog";
 import { PATHS, RUN_DIR, STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
 import { defaultState, loadState, RESTART_BACKOFF_INITIAL_MS, saveState, updateState, type HostState } from "../src/state";
+import { VERIFY_ARGS } from "../src/system/anonrc";
 import { TIMEOUTS } from "../src/system/timeouts";
 import { RECHECK_DELAY_MS } from "../src/watchdog";
 import { fakeNet } from "./helpers/fake-net";
@@ -321,5 +322,43 @@ describe("watchdog command", () => {
     expect(t.logs.at(-1)).toMatchObject({ level: "error" });
     expect(t.logs.at(-1)!.msg).toContain("could not save");
     expect(sys.text(PATHS.stateFile)).toBe("{oops");
+  });
+});
+
+describe("watchdog command: config checks (final review I1)", () => {
+  test("checks anon with --verify-config and nginx with nginx -t, each before its restart", async () => {
+    const sys = await stateSys({ alerts: ALERTS_ON });
+    const t = makeCtx({ sys, net: fakeNet(), anyone: { probe: async () => ({ up: false, detail: "timeout" }) } });
+    expect(await watchdogCommand(t.ctx, parseArgs(["watchdog"]))).toBe(0);
+    const seq = sys.calls
+      .filter((c) => c.args.includes("--verify-config") || c.cmd === "nginx" || (c.cmd === "systemctl" && c.args[0] === "restart"))
+      .map((c) => [[c.cmd, ...c.args].join(" "), c.opts?.timeoutMs]);
+    expect(seq).toEqual([
+      [[PATHS.anonBin, ...VERIFY_ARGS].join(" "), TIMEOUTS.verifyConfig],
+      ["systemctl restart anon@default", TIMEOUTS.restartUnit],
+      ["nginx -t", TIMEOUTS.nginxTest],
+      ["systemctl restart nginx", TIMEOUTS.nginxReload],
+    ]);
+  });
+
+  test("an nginx config that nginx -t rejects: nginx is not restarted, anon is", async () => {
+    const sys = await stateSys({ alerts: ALERTS_ON });
+    sys.onExec((cmd, args) => (cmd === "nginx" && args[0] === "-t" ? { code: 1, stdout: "", stderr: "nginx: [emerg] unknown directive" } : undefined));
+    const t = makeCtx({ sys, net: fakeNet(), anyone: { probe: async () => ({ up: false, detail: "timeout" }) } });
+    expect(await watchdogCommand(t.ctx, parseArgs(["watchdog"]))).toBe(0);
+    const restarted = sys.calls.filter((c) => c.cmd === "systemctl" && c.args[0] === "restart").map((c) => c.args[1]);
+    expect(restarted).toEqual(["anon@default"]);
+    expect(t.logs.some((l) => l.msg.startsWith("config invalid, not restarting nginx:") && l.msg.includes("unknown directive"))).toBe(true);
+  });
+
+  test("configProblem: null when valid; the reason for a failure, a timeout or an unknown unit", async () => {
+    const ok = new FakeSys();
+    expect(await configProblem(ok, "nginx", 1000)).toBeNull();
+    expect(await configProblem(ok, "anon@default", 1000)).toBeNull();
+    const bad = new FakeSys().onExec(() => ({ code: 1, stdout: "", stderr: "line 3: bad" }));
+    expect(await configProblem(bad, "anon@default", 1000)).toContain("line 3: bad");
+    const slow = new FakeSys().onExec(() => ({ code: 124, stdout: "", stderr: "", timedOut: true }));
+    expect(await configProblem(slow, "nginx", 1000)).toContain("timed out");
+    expect(await configProblem(ok, "sshd", 1000)).toContain("no config check");
   });
 });

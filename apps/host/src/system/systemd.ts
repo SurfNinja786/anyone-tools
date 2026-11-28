@@ -18,9 +18,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=${PATHS.binary} watchdog
-# Worst case about 13 min 46 s (the sum is in timeouts.ts): two 60 s checks, local client checks,
-# the hosts list (3 signers, 30 s each), restarts (120 s + 90 s), a 2 min wait, two more checks,
-# an alert with one retry.
+# Worst case about 15 min 28 s (the sum is in timeouts.ts): two 60 s checks, local client checks,
+# the hosts list (3 signers, 30 s each), config checks (60 s + 30 s) and restarts (120 s + 90 s),
+# a 2 min wait, two more checks, an alert with one retry.
 TimeoutStartSec=${WATCHDOG_TIMEOUT_START_MIN}min
 
 # Runs as root because it restarts anon@default and nginx. Everything else is locked down:
