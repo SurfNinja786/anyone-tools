@@ -15,7 +15,7 @@ const deps = {
   socksReachable: () => tcpReachable(cfg.socksHost, cfg.socksPort, 3_000),
   fetchList: () =>
     fetchVerifiedHostsList({
-      get: (host, path) => httpGet(dial, host, path, { timeoutMs: cfg.siteTimeoutMs, readBody: true, maxBodyBytes: 2_000_000 }),
+      get: (host, path) => httpGet(dial, host, path, { timeoutMs: cfg.listTimeoutMs, readBody: true, maxBodyBytes: 2_000_000 }),
       now: () => new Date(),
     }),
   probe: async (address: string) => {

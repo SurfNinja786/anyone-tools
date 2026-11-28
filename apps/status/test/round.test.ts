@@ -126,7 +126,7 @@ describe("runRound", () => {
     const m = await runRound(d);
     const up = m.sites.find((s) => s.domain === "up.anyone")!;
     expect(up.stats.uptime24h).toBe(1);
-    expect(m.generatedAt).toBe(t);
+    expect(m.generatedAt).toBeGreaterThan(up.stats.lastCheck!);
   });
 
   test("corrupt last_good_list meta: offline round still publishes and the meta is deleted", async () => {
@@ -161,6 +161,14 @@ describe("runRound", () => {
     expect(m.checkerState).toBe("offline");
     expect(m.offlineSince).toBeNull();
     expect(JSON.parse(d.files["status.json"]!).offline_since).toBeNull();
+  });
+
+  test("logs the round duration", async () => {
+    let t = T0;
+    const d = deps({ now: () => (t += 1500) });
+    await runRound(d);
+    const line = d.logs.find((l) => l.startsWith("info: round finished in "));
+    expect(line).toMatch(/^info: round finished in \d+\.\ds$/);
   });
 
   test("tampered list is rejected loudly and not used", async () => {

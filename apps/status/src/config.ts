@@ -5,6 +5,8 @@ export interface StatusConfig {
   outDir: string;
   intervalMs: number;
   siteTimeoutMs: number;
+  /** HTTP timeout for each hosts-list fetch (signer request). */
+  listTimeoutMs: number;
   concurrency: number;
 }
 
@@ -24,6 +26,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     outDir: env.OUT_DIR || "/var/www/anyone-status",
     intervalMs: int(env, "INTERVAL_MS", 300_000),
     siteTimeoutMs: int(env, "SITE_TIMEOUT_MS", 60_000),
+    listTimeoutMs: int(env, "LIST_TIMEOUT_MS", 30_000),
     concurrency: int(env, "CONCURRENCY", 2),
   };
 }

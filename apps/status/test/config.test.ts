@@ -10,6 +10,7 @@ describe("config", () => {
       outDir: "/var/www/anyone-status",
       intervalMs: 300_000,
       siteTimeoutMs: 60_000,
+      listTimeoutMs: 30_000,
       concurrency: 2,
     });
   });
@@ -19,6 +20,7 @@ describe("config", () => {
     expect(c.socksPort).toBe(9150);
     expect(c.dbPath).toBe("./tmp/s.db");
     expect(c.intervalMs).toBe(60_000);
+    expect(loadConfig({ LIST_TIMEOUT_MS: "45000" }).listTimeoutMs).toBe(45_000);
   });
 
   test("rejects garbage numbers", () => {

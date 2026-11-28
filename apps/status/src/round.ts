@@ -94,7 +94,15 @@ async function publish(d: RoundDeps, state: CheckerState): Promise<PageModel> {
 }
 
 export async function runRound(d: RoundDeps): Promise<PageModel> {
-  const now = d.now();
+  const start = d.now();
+  try {
+    return await round(d, start);
+  } finally {
+    d.log("info", `round finished in ${((d.now() - start) / 1000).toFixed(1)}s`);
+  }
+}
+
+async function round(d: RoundDeps, now: number): Promise<PageModel> {
 
   if (!(await d.socksReachable())) {
     if (!d.db.getMeta(META_OFFLINE)) d.db.setMeta(META_OFFLINE, String(now));
