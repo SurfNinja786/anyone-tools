@@ -129,6 +129,40 @@ describe("runRound", () => {
     expect(m.generatedAt).toBe(t);
   });
 
+  test("corrupt last_good_list meta: offline round still publishes and the meta is deleted", async () => {
+    const d = deps({ socksReachable: async () => false });
+    d.db.setMeta("last_good_list", "{bad");
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("offline");
+    expect(m.listPublished).toBeNull();
+    expect(d.files["status.json"]).toBeDefined();
+    expect(d.files["index.html"]).toBeDefined();
+    expect(d.db.getMeta("last_good_list")).toBeNull();
+    expect(d.logs.some((l) => l.startsWith("error:") && l.includes("last_good_list"))).toBe(true);
+  });
+
+  test("wrong-shape last_good_list plus a fetch failure → no-list, no throw", async () => {
+    const d = deps({
+      fetchList: async () => {
+        throw new HostsListError("fetch", "down");
+      },
+    });
+    d.db.setMeta("last_good_list", JSON.stringify({ published: 1, validUntil: T0 + 86_400_000, entries: [{ domain: 5 }] }));
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("no-list");
+    expect(d.db.getMeta("last_good_list")).toBeNull();
+    expect(d.db.checksSince(0).length).toBe(0);
+  });
+
+  test("non-numeric offline_since publishes offlineSince null", async () => {
+    const d = deps({ socksReachable: async () => false });
+    d.db.setMeta("offline_since", "abc");
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("offline");
+    expect(m.offlineSince).toBeNull();
+    expect(JSON.parse(d.files["status.json"]!).offline_since).toBeNull();
+  });
+
   test("tampered list is rejected loudly and not used", async () => {
     const d = deps({
       fetchList: async () => {

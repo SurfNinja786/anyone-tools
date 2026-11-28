@@ -26,15 +26,45 @@ interface StoredList {
 const META_LIST = "last_good_list";
 const META_OFFLINE = "offline_since";
 
-function loadLastGood(db: StatusDb): StoredList | null {
-  const raw = db.getMeta(META_LIST);
-  return raw ? (JSON.parse(raw) as StoredList) : null;
+function isStoredList(v: unknown): v is StoredList {
+  if (typeof v !== "object" || v === null) return false;
+  const o = v as Record<string, unknown>;
+  return (
+    Number.isFinite(o.published) &&
+    Number.isFinite(o.validUntil) &&
+    Array.isArray(o.entries) &&
+    o.entries.every(
+      (e) => typeof e === "object" && e !== null && typeof e.domain === "string" && typeof e.address === "string",
+    )
+  );
 }
 
-export function buildModel(db: StatusDb, now: number, state: CheckerState): PageModel {
+/** Returns the stored last-good list. A corrupt one is deleted, reported via `onCorrupt`, and treated as absent. */
+function loadLastGood(db: StatusDb, onCorrupt?: (reason: string) => void): StoredList | null {
+  const raw = db.getMeta(META_LIST);
+  if (!raw) return null;
+  let reason: string;
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (isStoredList(v)) return v;
+    reason = "wrong shape";
+  } catch (e) {
+    reason = `invalid JSON: ${(e as Error).message}`;
+  }
+  db.deleteMeta(META_LIST);
+  onCorrupt?.(reason);
+  return null;
+}
+
+function corruptLogger(log?: RoundDeps["log"]): ((reason: string) => void) | undefined {
+  return log && ((reason) => log("error", `stored ${META_LIST} is corrupt (${reason}); deleted it`));
+}
+
+export function buildModel(db: StatusDb, now: number, state: CheckerState, log?: RoundDeps["log"]): PageModel {
   const checks = db.checksSince(now - 7 * DAY_MS);
-  const offline = db.getMeta(META_OFFLINE);
-  const last = loadLastGood(db);
+  const offlineRaw = db.getMeta(META_OFFLINE);
+  const offline = offlineRaw === null || offlineRaw === "" ? NaN : Number(offlineRaw);
+  const last = loadLastGood(db, corruptLogger(log));
   const byDomain = new Map<string, CheckRow[]>();
   for (const c of checks) {
     const a = byDomain.get(c.domain);
@@ -45,7 +75,7 @@ export function buildModel(db: StatusDb, now: number, state: CheckerState): Page
     generatedAt: now,
     listPublished: last?.published ?? null,
     checkerState: state,
-    offlineSince: offline ? Number(offline) : null,
+    offlineSince: Number.isFinite(offline) ? offline : null,
     sites: db.sites().map((s) => ({
       domain: s.domain,
       address: s.address,
@@ -57,7 +87,7 @@ export function buildModel(db: StatusDb, now: number, state: CheckerState): Page
 
 /** Takes a fresh timestamp so the stats window includes checks stamped during this round. */
 async function publish(d: RoundDeps, state: CheckerState): Promise<PageModel> {
-  const model = buildModel(d.db, d.now(), state);
+  const model = buildModel(d.db, d.now(), state, d.log);
   await d.write("status.json", renderJson(model));
   await d.write("index.html", renderHtml(model));
   return model;
@@ -93,7 +123,7 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
     const err = e instanceof HostsListError ? e : new HostsListError("fetch", String(e));
     const tamper = TAMPER_CODES.includes(err.code);
     d.log(tamper ? "error" : "warn", `hosts list rejected (${err.code}): ${err.message}`);
-    const last = loadLastGood(d.db);
+    const last = loadLastGood(d.db, corruptLogger(d.log));
     if (!last || last.validUntil <= now) {
       d.db.deleteMeta(META_OFFLINE);
       return publish(d, "no-list");
