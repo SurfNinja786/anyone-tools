@@ -132,5 +132,9 @@ the release key built into the program you have. Only then does it download the 
 check its fingerprint. It asks before it replaces anything, runs the new program once to check it
 starts, and keeps the old one if anything fails. To answer yes for you (in a script), add `--yes`.
 
+An update replaces only the program. If a new version writes the watchdog's or nginx's settings
+differently, `sudo anyone-host status` (and the next `update`) say so; then run
+`sudo anyone-host setup` again to rewrite them.
+
 `update` talks to GitHub directly, so GitHub sees your server's IP address when you run it (see
 [privacy](privacy.md)).

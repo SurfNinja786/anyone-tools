@@ -7,6 +7,8 @@ import { configProblem, watchdogCommand } from "../src/commands/watchdog";
 import { PATHS, RUN_DIR, STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
 import { defaultState, loadState, RESTART_BACKOFF_INITIAL_MS, saveState, updateState, type HostState } from "../src/state";
 import { VERIFY_ARGS } from "../src/system/anonrc";
+import { nginxSiteConfig } from "../src/system/nginx";
+import { SETUP_RERUN_HINT, staleSettings, watchdogServiceUnit, watchdogTimerUnit } from "../src/system/systemd";
 import { TIMEOUTS } from "../src/system/timeouts";
 import { RECHECK_DELAY_MS } from "../src/watchdog";
 import { fakeNet } from "./helpers/fake-net";
@@ -360,5 +362,36 @@ describe("watchdog command: config checks (final review I1)", () => {
     const slow = new FakeSys().onExec(() => ({ code: 124, stdout: "", stderr: "", timedOut: true }));
     expect(await configProblem(slow, "nginx", 1000)).toContain("timed out");
     expect(await configProblem(ok, "sshd", 1000)).toContain("no config check");
+  });
+});
+
+describe("settings written by an older version (final review M6)", () => {
+  const current = (sys: FakeSys, port = 8091) => {
+    sys.seedFile(PATHS.watchdogService, watchdogServiceUnit(), 0o644);
+    sys.seedFile(PATHS.watchdogTimer, watchdogTimerUnit(), 0o644);
+    sys.seedFile(PATHS.nginxSiteAvailable, nginxSiteConfig(port), 0o644);
+    return sys;
+  };
+
+  test("staleSettings lists only installed files whose text differs from this version's", async () => {
+    const sys = current(new FakeSys());
+    expect(await staleSettings(sys, 8091)).toEqual([]);
+    sys.seedFile(PATHS.watchdogService, "# Managed by anyone-host (old)\n", 0o644);
+    sys.seedFile(PATHS.nginxSiteAvailable, nginxSiteConfig(8091).replace("    error_log /var/log/nginx/error.log crit;\n", ""), 0o644);
+    expect(await staleSettings(sys, 8091)).toEqual([PATHS.watchdogService, PATHS.nginxSiteAvailable]);
+    expect(await staleSettings(new FakeSys(), 8091)).toEqual([]); // nothing installed: nothing stale
+    expect(await staleSettings(sys, null)).toEqual([PATHS.watchdogService]); // no port known: nginx not compared
+  });
+
+  test("status prints the setup hint when an installed file is out of date, and not otherwise", async () => {
+    const sys = current(await stateSys());
+    const t = makeCtx({ sys });
+    await statusCommand(t.ctx, parseArgs(["status"]));
+    expect(t.out.join("\n")).not.toContain(SETUP_RERUN_HINT);
+    sys.seedFile(PATHS.watchdogTimer, "[Timer]\nOnUnitActiveSec=5min\n", 0o644);
+    const t2 = makeCtx({ sys });
+    await statusCommand(t2.ctx, parseArgs(["status"]));
+    expect(t2.out.join("\n")).toContain(SETUP_RERUN_HINT);
+    expect(t2.out.join("\n")).toContain(PATHS.watchdogTimer);
   });
 });

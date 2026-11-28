@@ -36,6 +36,10 @@ It checks your site through the Anyone network, like a visitor would, so it can 
 
 **`Services:`** whether `anon@default`, `nginx` and the watchdog timer are `active`.
 
+**"writes these settings differently"**: after an update, the watchdog's or nginx's settings
+files on disk are the ones an older version wrote. Only setup rewrites them, so run
+`sudo anyone-host setup` again. It is safe to repeat, and your site and address stay as they are.
+
 ## "Site: DOWN"
 
 1. Wait 10 minutes: the watchdog checks and repairs the site on its own.

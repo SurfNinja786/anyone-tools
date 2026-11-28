@@ -2,7 +2,7 @@ import type { Command } from "../cli";
 import { requireRoot } from "../context";
 import { checkName } from "../name/uns";
 import { loadState } from "../state";
-import { ANON_UNIT, isActive, unitLastExit, WATCHDOG_SERVICE, WATCHDOG_TIMER } from "../system/systemd";
+import { ANON_UNIT, isActive, SETUP_RERUN_HINT, staleSettings, unitLastExit, WATCHDOG_SERVICE, WATCHDOG_TIMER } from "../system/systemd";
 
 /** The timer runs every 10 minutes, so a result older than this means runs are missing. */
 const STALE_CHECK_MS = 30 * 60_000;
@@ -79,5 +79,7 @@ export const statusCommand: Command = async (ctx) => {
   }
   ctx.io.out(`Services:  anon@default ${anon}, nginx ${nginx}, watchdog timer ${timer}`);
   ctx.io.out(`Alerts:    ${state.alerts.enabled ? `on (${state.alerts.server})` : "off"}`);
+  const stale = await staleSettings(ctx.sys, state.port);
+  if (stale.length > 0) ctx.io.out(`\n${SETUP_RERUN_HINT} ${stale.join(", ")}`);
   return probe.up ? 0 : 1;
 };

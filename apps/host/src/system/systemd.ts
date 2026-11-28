@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { PATHS, RUN_DIR } from "../paths";
 import { ExecError, readTextIfExists, run, type Sys, writeFileAtomic } from "../sys";
+import { nginxSiteConfig } from "./nginx";
 import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN } from "./timeouts";
 
 /** The real anon daemon. Plain anon.service is a oneshot wrapper that always reports active. */
@@ -147,4 +148,30 @@ export async function tryRestartUnit(sys: Sys, unit: string): Promise<void> {
 
 export async function stopUnit(sys: Sys, unit: string): Promise<void> {
   await run(sys, "systemctl", ["stop", unit], { timeoutMs: TIMEOUTS.systemctlChange });
+}
+
+/**
+ * Shown by status and update when an installed file differs from what this version writes (a
+ * release changed the unit or the nginx site). Only setup rewrites them.
+ */
+export const SETUP_RERUN_HINT =
+  'This version of anyone-host writes these settings differently. Run "sudo anyone-host setup" again to update them (it is safe to repeat; your site and address stay):';
+
+/**
+ * The installed watchdog units and nginx site (when `port` is known) whose text is not what this
+ * version would write. Missing files are not listed: whether anything is installed is setup's and
+ * status's business.
+ */
+export async function staleSettings(sys: Sys, port: number | null): Promise<string[]> {
+  const expected: [string, string][] = [
+    [PATHS.watchdogService, watchdogServiceUnit()],
+    [PATHS.watchdogTimer, watchdogTimerUnit()],
+  ];
+  if (port !== null) expected.push([PATHS.nginxSiteAvailable, nginxSiteConfig(port)]);
+  const out: string[] = [];
+  for (const [path, text] of expected) {
+    const installed = await readTextIfExists(sys, path);
+    if (installed !== null && installed !== text) out.push(path);
+  }
+  return out;
 }

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { PATHS } from "../src/paths";
+import { SETUP_RERUN_HINT } from "../src/system/systemd";
 import { join } from "node:path";
 import { parseArgs, runCli } from "../src/cli";
 import { COMMANDS } from "../src/commands";
@@ -38,6 +40,15 @@ describe("update command", () => {
     const t = makeCtx();
     await expect(updateCommand(t.ctx, parseArgs(["update", "--yes"]))).rejects.toThrow(/release repository/);
     expect(t.net.gets).toEqual([]);
+  });
+  test("prints the setup hint first when the installed watchdog unit is not this version's (final review M6)", async () => {
+    const t = makeCtx();
+    t.sys.seedFile(PATHS.watchdogService, "# Managed by anyone-host (an older version)\n", 0o644);
+    await expect(updateCommand(t.ctx, parseArgs(["update", "--yes"]))).rejects.toThrow(/release repository/);
+    expect(t.out.join("\n")).toContain(SETUP_RERUN_HINT);
+    const clean = makeCtx();
+    await expect(updateCommand(clean.ctx, parseArgs(["update", "--yes"]))).rejects.toThrow(/release repository/);
+    expect(clean.out.join("\n")).not.toContain(SETUP_RERUN_HINT);
   });
   test("an unsupported architecture is a usage error", async () => {
     await expect(updateCommand(makeCtx({ arch: "ia32" }).ctx, parseArgs(["update"]))).rejects.toThrow(/unsupported architecture/);
