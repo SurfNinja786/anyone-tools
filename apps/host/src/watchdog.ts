@@ -4,7 +4,7 @@ import { WATCHDOG_LOCK } from "./paths";
 import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type AlertsConfig, type HostState, type WatchdogResult } from "./state";
 import type { Sys } from "./sys";
 import { ANON_UNIT } from "./system/systemd";
-import { TIMEOUTS } from "./system/timeouts";
+import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN } from "./system/timeouts";
 
 export interface ProbeResult {
   up: boolean;
@@ -253,4 +253,24 @@ export async function withWatchdogLock<T>(sys: Sys, log: (level: LogLevel, msg: 
     }
     throw e;
   }
+}
+
+/** Longer than any watchdog run can last (the unit's TimeoutStartSec). */
+export const WATCHDOG_LOCK_WAIT_MS = WATCHDOG_TIMEOUT_START_MIN * 60_000;
+
+/**
+ * For setup and uninstall: runs `fn` holding WATCHDOG_LOCK, so no watchdog run restarts anon or
+ * nginx, or writes the state, while they change them. When a run is in progress, `onWait` is
+ * called once and this waits for it (at most WATCHDOG_LOCK_WAIT_MS, then EBUSY).
+ */
+export async function holdWatchdogLock<T>(sys: Sys, onWait: () => void, fn: () => Promise<T>): Promise<T> {
+  let started = false;
+  try {
+    return await withHostLock(sys, WATCHDOG_LOCK, () => ((started = true), fn()), { timeoutMs: 0 });
+  } catch (e) {
+    const err = e as { code?: unknown; path?: unknown };
+    if (started || err?.code !== "EBUSY" || err.path !== WATCHDOG_LOCK) throw e;
+  }
+  onWait();
+  return withHostLock(sys, WATCHDOG_LOCK, fn, { timeoutMs: WATCHDOG_LOCK_WAIT_MS });
 }
