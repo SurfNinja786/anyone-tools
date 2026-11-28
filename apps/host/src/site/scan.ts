@@ -2,7 +2,7 @@ import { sanitizeLogLine } from "@anyone-tools/common";
 import { posix } from "node:path";
 import type { Sys } from "../sys";
 import { imageHasGps, MAX_IMAGE_BYTES } from "./exif";
-import { asSourceChanged, symlinkStaysInside, walkSource, type SourceTree, type WalkLimits } from "./walk";
+import { asSourceChanged, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
 
 export type FindingKind =
   | "external-resource"
@@ -200,8 +200,8 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
       continue;
     }
     if (e.kind === "symlink") {
-      if (!symlinkStaysInside(e.rel, e.target ?? "")) {
-        out.push({ level: "warn", kind: "symlink-outside", file: e.rel, detail: `points outside the folder (${e.target}); publish always refuses this` });
+      if (!symlinkTargetAllowed(e.target ?? "")) {
+        out.push({ level: "warn", kind: "symlink-outside", file: e.rel, detail: `${SYMLINK_RULE} (${e.target}); publish always refuses this` });
       }
       continue;
     }

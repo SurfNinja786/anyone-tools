@@ -54,8 +54,25 @@ describe("publishSite", () => {
   test("refuses a symlink that points outside the folder, and changes nothing", async () => {
     const sys = src().seedLink("/home/me/site/secret", "../../../etc/shadow");
     const before = sys.paths();
-    await expect(publishSite(sys, "/home/me/site", { now: T0 })).rejects.toThrow(/outside the folder: secret -> /);
+    await expect(publishSite(sys, "/home/me/site", { now: T0 })).rejects.toThrow(
+      "refusing to publish: links may not contain .. or start with /; copy the file instead: secret -> ../../../etc/shadow",
+    );
     expect(sys.paths()).toEqual(before);
+  });
+
+  test("refuses a chain of relative links that escapes the folder, and links that use .. at all", async () => {
+    const chain = "abcdefghijklm".split("").join("/");
+    const sys = src()
+      .seedLink(`/home/me/site/${chain}`, Array(12).fill("..").join("/"))
+      .seedLink("/home/me/site/x", `${chain}/../../../../../../../../../../../../../../etc/passwd`);
+    await expect(publishSite(sys, "/home/me/site", { now: T0 })).rejects.toThrow(PublishError);
+    for (const [link, target] of [["sub/d", ".."], ["e", "sub/d/../.."], ["img/x", "../a.png"], ["abs", "/srv/a.png"]]) {
+      const one = src().seedLink(`/home/me/site/${link}`, target!);
+      const before = one.paths();
+      await expect(publishSite(one, "/home/me/site", { now: T0 })).rejects.toThrow(`${link} -> ${target}`);
+      expect(one.paths()).toEqual(before);
+    }
+    expect(await sys.exists(PATHS.webRoot)).toBe(false);
   });
 
   test("refuses to replace a real folder at current", async () => {

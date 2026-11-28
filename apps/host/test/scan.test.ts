@@ -149,6 +149,25 @@ describe("scanSite reads only what the walk saw, inside the resolved folder", ()
   });
 });
 
+describe("links that use .. or start with /", () => {
+  test("are warnings, including a chain that is lexically inside", async () => {
+    const sys = new FakeSys()
+      .seedLink("/s/a/b/m", "../..")
+      .seedLink("/s/x", "a/b/m/../../etc/passwd")
+      .seedLink("/s/img/up", "../a.png")
+      .seedLink("/s/ok", "img/a.png")
+      .seedFile("/s/img/a.png", CLEAN_PNG);
+    expect(summary(await scanSite(sys, "/s"))).toEqual([
+      "warn symlink-outside a/b/m",
+      "warn symlink-outside img/up",
+      "warn symlink-outside x",
+    ]);
+    expect((await scanSite(sys, "/s"))[0]?.detail).toBe(
+      "links may not contain .. or start with /; copy the file instead (../..); publish always refuses this",
+    );
+  });
+});
+
 describe("blockingFindings / formatFindings", () => {
   const fs: Finding[] = [
     { level: "warn", kind: "gps", file: "a.jpg", detail: "has GPS location data" },

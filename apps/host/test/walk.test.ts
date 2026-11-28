@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { asSourceChanged, SourceChangedError, symlinkStaysInside, walkSource, walkTree, WalkError } from "../src/site/walk";
+import { asSourceChanged, SourceChangedError, symlinkTargetAllowed, walkSource, walkTree, WalkError } from "../src/site/walk";
 import { FakeSys } from "./helpers/fake-sys";
 
 const tree = () =>
@@ -72,20 +72,29 @@ describe("asSourceChanged", () => {
   });
 });
 
-describe("symlinkStaysInside", () => {
-  const cases: [string, string, boolean][] = [
-    ["img/b.png", "a.png", true],
-    ["img/b.png", "../index.html", true],
-    ["l", ".", true],
-    ["l", "../x", false],
-    ["d/l", "../../x", false],
-    ["d/l", "./e/../../..", false],
-    ["l", "/etc/passwd", false],
-    ["l", "", false],
+describe("symlinkTargetAllowed", () => {
+  // No ".." segment and no absolute target: resolution can only move downward, so it stays inside.
+  const chain = `${"abcdefghijklm".split("").join("/")}`; // a/b/.../m
+  const cases: [string, boolean][] = [
+    ["a.png", true],
+    ["sub/a.png", true],
+    [".", true],
+    ["./x", true],
+    ["../index.html", false], // img/x -> ../a.png style: now refused
+    ["../x", false],
+    ["../../x", false],
+    ["./e/../../..", false],
+    ["..", false], // sub/d -> ..
+    ["sub/d/../..", false], // e -> sub/d/../..
+    ["../../../../../../../../../../../../..", false], // the chain's last link, lexically "."
+    [`${chain}/../../../../../../../../../../../../../../etc/passwd`, false], // x -> chain/../../../etc/passwd
+    ["a/..b/c", true], // "..b" is a name, not ".."
+    ["/etc/passwd", false],
+    ["", false],
   ];
-  for (const [rel, target, ok] of cases) {
-    test(`${rel} -> ${JSON.stringify(target)} is ${ok ? "inside" : "outside"}`, () => {
-      expect(symlinkStaysInside(rel, target)).toBe(ok);
+  for (const [target, ok] of cases) {
+    test(`${JSON.stringify(target)} is ${ok ? "allowed" : "refused"}`, () => {
+      expect(symlinkTargetAllowed(target)).toBe(ok);
     });
   }
 });

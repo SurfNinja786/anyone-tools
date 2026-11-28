@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import { withHostLock } from "../locks";
 import { PATHS, PUBLISH_LOCK } from "../paths";
 import type { Sys } from "../sys";
-import { asSourceChanged, SourceChangedError, symlinkStaysInside, walkSource, type SourceTree, type WalkLimits } from "./walk";
+import { asSourceChanged, SourceChangedError, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
 
 export const KEEP_RELEASES = 3;
 const RELEASE_ID = /^\d{8}T\d{6}Z(?:-\d{1,3})?$/;
@@ -30,7 +30,7 @@ export function releaseId(now: number): string {
 /**
  * Copies the source folder into releases/<id> (files 0644, folders 0755, readable by nginx's
  * www-data), then swaps the `current` symlink atomically: a temp link renamed over it. Keeps the
- * newest KEEP_RELEASES releases. Refuses symlinks that are absolute or lead outside the folder.
+ * newest KEEP_RELEASES releases. Refuses every symlink whose target is absolute or has a ".." segment (symlinkTargetAllowed).
  *
  * Pass `tree` (from walkSource) when the caller already walked and scanned the folder, so what is
  * published is exactly what was scanned; `src` is then unused. Every file is copied from the
@@ -48,10 +48,10 @@ export async function publishSite(
   const current = posix.join(webRoot, "current");
   const { root, entries } = opts.tree ?? (await walkSource(sys, src, opts.limits));
 
-  const escaping = entries.filter((e) => e.kind === "symlink" && !symlinkStaysInside(e.rel, e.target ?? ""));
+  const escaping = entries.filter((e) => e.kind === "symlink" && !symlinkTargetAllowed(e.target ?? ""));
   if (escaping.length > 0) {
     const list = escaping.map((e) => `${sanitizeLogLine(e.rel)} -> ${sanitizeLogLine(e.target ?? "")}`).join(", ");
-    throw new PublishError(`refusing to publish: these links point outside the folder: ${list}`);
+    throw new PublishError(`refusing to publish: ${SYMLINK_RULE}: ${list}`);
   }
 
   return withHostLock(

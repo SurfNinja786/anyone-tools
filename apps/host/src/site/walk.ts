@@ -107,9 +107,15 @@ export async function walkTree(sys: Sys, root: string, limits: WalkLimits = DEFA
   return out;
 }
 
-/** True when a symlink at `rel` with link text `target` is relative and resolves inside the root. */
-export function symlinkStaysInside(rel: string, target: string): boolean {
-  if (target === "" || posix.isAbsolute(target)) return false;
-  const resolved = posix.normalize(posix.join(posix.dirname(rel), target));
-  return resolved !== ".." && !resolved.startsWith("../");
+/** Why a link was refused, for the publish error and the scanner. */
+export const SYMLINK_RULE = "links may not contain .. or start with /; copy the file instead";
+
+/**
+ * True when a symlink's link text is relative and has no ".." segment. Resolution can then only
+ * move downward from the link's own folder, so it always stays inside the site, however links
+ * are chained. (A lexical check is not enough: a/b/m -> ../.. then x -> a/b/m/../../etc/passwd
+ * looks inside, but the kernel follows m first and lands outside.)
+ */
+export function symlinkTargetAllowed(target: string): boolean {
+  return target !== "" && !target.startsWith("/") && !target.split("/").includes("..");
 }
