@@ -1,4 +1,8 @@
+import { ed25519 } from "@noble/curves/ed25519";
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
 import { describe, expect, test } from "bun:test";
+import { publicKeyFromAddress } from "../src/address";
 import { parseHostsDocument } from "../src/parse";
 import { verifyHostsDocument } from "../src/verify";
 import { HostsListError } from "../src/errors";
@@ -65,5 +69,57 @@ describe("verifyHostsDocument", () => {
     });
     const v = verifyHostsDocument(parseHostsDocument(text), { pinnedSigners: [signer], now: new Date("2026-11-27T12:00:00Z") });
     expect(v.entries).toEqual([]);
+  });
+
+  test("signature covers the mappings: changed mapping with recomputed digest (signature)", () => {
+    const original = parseHostsDocument(fixture);
+    const block = original.mappingBlock.replace("anondrop.anyone", "anondrap.anyone");
+    expect(block).not.toBe(original.mappingBlock);
+    const t = fixture
+      .replace("anondrop.anyone", "anondrap.anyone")
+      .replace(original.digestHex, bytesToHex(sha256(new TextEncoder().encode(block))));
+    const doc = parseHostsDocument(t);
+    expect(doc.mappingBlock).toBe(block);
+    expect(code(() => verifyHostsDocument(doc, { pinnedSigners: LIVE_SIGNERS, now: BEFORE_EXPIRY }))).toBe("signature");
+  });
+
+  test("swapping the signer line to another pinned signer (signature)", () => {
+    const t = fixture.replace(`anyone-hosts-signature ${LIVE_SIGNERS[0]}`, `anyone-hosts-signature ${LIVE_SIGNERS[1]}`);
+    const doc = parseHostsDocument(t);
+    expect(doc.signer).toBe(LIVE_SIGNERS[1]);
+    expect(code(() => verifyHostsDocument(doc, { pinnedSigners: LIVE_SIGNERS, now: BEFORE_EXPIRY }))).toBe("signature");
+  });
+
+  test("helper doc with its signer swapped to a pinned key the helper does not own (signature)", () => {
+    const { text, signer } = makeSignedDoc({
+      mappings: [`good.anyone ${VALID_ADDR}`],
+      published: new Date("2026-11-27T00:00:00Z"),
+      validUntil: new Date("2026-11-28T00:00:00Z"),
+    });
+    expect(signer).not.toBe(VALID_ADDR);
+    const doc = parseHostsDocument(text.replace(`anyone-hosts-signature ${signer}`, `anyone-hosts-signature ${VALID_ADDR}`));
+    expect(doc.signer).toBe(VALID_ADDR);
+    expect(
+      code(() => verifyHostsDocument(doc, { pinnedSigners: [VALID_ADDR], now: new Date("2026-11-27T12:00:00Z") })),
+    ).toBe("signature");
+  });
+
+  test("a signature whose R is not a valid point (signature)", () => {
+    const bogus = new Uint8Array(64);
+    bogus.fill(0xff, 0, 32); // R: y >= p, not a canonical point encoding
+    const original = parseHostsDocument(fixture);
+    const pk = publicKeyFromAddress(original.signer)!;
+    let rejected = false;
+    try {
+      rejected = !ed25519.verify(bogus, new Uint8Array(1), pk);
+    } catch {
+      rejected = true;
+    }
+    expect(rejected).toBe(true);
+    const b64 = Buffer.from(bogus).toString("base64");
+    const t = fixture.replace(/-----BEGIN SIGNATURE-----\n[\s\S]*?-----END SIGNATURE-----/, `-----BEGIN SIGNATURE-----\n${b64}\n-----END SIGNATURE-----`);
+    const doc = parseHostsDocument(t);
+    expect(Array.from(doc.signature)).toEqual(Array.from(bogus));
+    expect(code(() => verifyHostsDocument(doc, { pinnedSigners: LIVE_SIGNERS, now: BEFORE_EXPIRY }))).toBe("signature");
   });
 });
