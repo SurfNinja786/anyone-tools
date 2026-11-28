@@ -1,0 +1,71 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { escapeHtml, renderHtml, renderJson, writeAtomic, type PageModel } from "../src/render";
+
+const model: PageModel = {
+  generatedAt: Date.UTC(2026, 10, 27, 12, 0, 0),
+  listPublished: Date.UTC(2026, 10, 27, 11, 55, 0),
+  checkerState: "ok",
+  offlineSince: null,
+  sites: [
+    {
+      domain: "good.anyone",
+      address: "c2ufao3nkeqk7mgdsferzbgtgpwsc36gzznyypqt46gyqz7bmd2aztqd.anyone",
+      removed: false,
+      stats: { up: true, lastCheck: Date.UTC(2026, 10, 27, 11, 59), ms: 812, httpStatus: 200, uptime24h: 1, uptime7d: 0.987, bars: [null, null, null, null, 1, 0.9, 1] },
+    },
+    {
+      domain: "<script>alert(1)</script>.anyone",
+      address: "x.anyone",
+      removed: true,
+      stats: { up: false, lastCheck: null, ms: null, httpStatus: null, uptime24h: null, uptime7d: null, bars: [null, null, null, null, null, null, null] },
+    },
+  ],
+};
+
+describe("render", () => {
+  test("escapeHtml", () => {
+    expect(escapeHtml(`<a href="x">'&'</a>`)).toBe("&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;");
+  });
+
+  test("json shape", () => {
+    const j = JSON.parse(renderJson(model));
+    expect(j.generated_at).toBe("2026-11-27T12:00:00.000Z");
+    expect(j.checker_state).toBe("ok");
+    expect(j.sites[0]).toEqual({
+      domain: "good.anyone",
+      address: "c2ufao3nkeqk7mgdsferzbgtgpwsc36gzznyypqt46gyqz7bmd2aztqd.anyone",
+      up: true,
+      last_check: "2026-11-27T11:59:00.000Z",
+      ms: 812,
+      http_status: 200,
+      uptime_24h: 1,
+      uptime_7d: 0.987,
+      bars: [null, null, null, null, 1, 0.9, 1],
+      removed: false,
+    });
+  });
+
+  test("html escapes hostile names and has no script", () => {
+    const html = renderHtml(model);
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;.anyone");
+    expect(html).toContain("good.anyone");
+    expect(html).toContain("98.7%");
+    expect(html).toContain("812 ms");
+  });
+
+  test("html shows offline banner", () => {
+    const html = renderHtml({ ...model, checkerState: "offline", offlineSince: Date.UTC(2026, 10, 27, 10, 0) });
+    expect(html).toContain("Checker offline since 2026-11-27 10:00 UTC");
+  });
+
+  test("writeAtomic writes file and leaves no temp files", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "status-"));
+    await writeAtomic(dir, "status.json", "{}");
+    expect(await readFile(join(dir, "status.json"), "utf8")).toBe("{}");
+    expect(await readdir(dir)).toEqual(["status.json"]);
+  });
+});
