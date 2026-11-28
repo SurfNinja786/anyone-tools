@@ -121,9 +121,13 @@ export async function installNginxSite(
   opts: { disableDefault: boolean; beforeDisableDefault?: () => Promise<void> },
 ): Promise<NginxUndo> {
   const config = nginxSiteConfig(port); // checks the port before anything is touched
+  const existing = await readTextIfExists(sys, PATHS.nginxSiteAvailable);
+  if (existing !== null && !existing.startsWith(MANAGED)) {
+    throw new NginxError(`${PATHS.nginxSiteAvailable} was not written by anyone-host. Move it out of the way, then run setup again.`);
+  }
   const linkMissing = await siteLinkMissing(sys);
   const undo: NginxUndo = {
-    previousConfig: await readTextIfExists(sys, PATHS.nginxSiteAvailable),
+    previousConfig: existing,
     createdLink: false,
     disabledDefault: false,
   };

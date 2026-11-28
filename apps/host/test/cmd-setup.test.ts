@@ -413,3 +413,13 @@ describe("Phase 5b review: default site, prompts, backoff, no anonrc, alerts", (
     expect(out).toContain("backup-keys");
   });
 });
+
+test("an owner's own sites-available/anyone-site is never overwritten: setup fails and says so", async () => {
+  const mine = "server { listen 80; root /home/me/www; }\n";
+  const sys = machine().seedFile(PATHS.nginxSiteAvailable, mine);
+  const t = makeCtx({ sys, net: keyNet() });
+  expect(await setup(t.ctx, yes)).toBe(1);
+  expect(sys.text(PATHS.nginxSiteAvailable)).toBe(mine);
+  expect(t.err.join("\n")).toContain(`${PATHS.nginxSiteAvailable} was not written by anyone-host. Move it out of the way, then run setup again`);
+  expect(sys.text(PATHS.anonrc)).toBe(STOCK_ANONRC); // rolled back
+});

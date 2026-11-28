@@ -171,3 +171,14 @@ describe("whose site is it (Phase 5b review)", () => {
     expect(await sys.exists(PATHS.nginxDefaultEnabled)).toBe(false);
   });
 });
+
+test("installNginxSite refuses a sites-available/anyone-site it did not write, before any change", async () => {
+  const sys = new FakeSys().seedFile(PATHS.nginxSiteAvailable, "server { listen 80; root /home/me/www; }\n");
+  const before = sys.paths();
+  await expect(installNginxSite(sys, 8091, { disableDefault: false })).rejects.toThrow(
+    new RegExp(`${PATHS.nginxSiteAvailable} was not written by anyone-host`),
+  );
+  expect(sys.text(PATHS.nginxSiteAvailable)).toBe("server { listen 80; root /home/me/www; }\n");
+  expect(sys.paths()).toEqual(before);
+  expect(sys.calls).toEqual([]);
+});
