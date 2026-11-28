@@ -32,8 +32,10 @@ async function stateSys(extra: Partial<HostState> = {}): Promise<FakeSys> {
   return sys;
 }
 
+const CHECKING = "Checking through the Anyone network (this can take a minute)…";
+
 describe("status", () => {
-  test("shows the site, name, watchdog, services and alerts", async () => {
+  test("shows the site, name, watchdog (with its age), services and alerts", async () => {
     const sys = await stateSys({
       name: "mysite.anyone",
       lastCheck: { at: Date.UTC(2026, 10, 28, 11, 50), outcome: "up", detail: "HTTP 200 in 900 ms" },
@@ -44,51 +46,89 @@ describe("status", () => {
       anyone: {
         probe: async (a) => (probed.push(a), { up: true, detail: "HTTP 200 in 800 ms" }),
         fetchList: async () => list([{ domain: "mysite.anyone", address: ADDRESS }]),
+        networkCheck: async () => {
+          throw new Error("not needed when the site is up");
+        },
       },
     });
     expect(await statusCommand(t.ctx, parseArgs(["status"]))).toBe(0);
     expect(probed).toEqual([ADDRESS]);
     expect(t.out).toEqual([
+      CHECKING,
       "Site:      up (HTTP 200 in 800 ms, checked through the Anyone network)",
       `Address:   http://${ADDRESS}`,
       "Name:      mysite.anyone (live)",
-      "Watchdog:  2026-11-28T11:50:00.000Z: up (HTTP 200 in 900 ms)",
+      "Watchdog:  2026-11-28T11:50:00.000Z (10 min ago): up (HTTP 200 in 900 ms)",
       "Services:  anon@default active, nginx inactive, watchdog timer active",
       "Alerts:    off",
     ]);
   });
 
-  test("a down site exits 1; a hosts-list failure is shown, not fatal", async () => {
+  test("a watchdog result older than 30 minutes is flagged", async () => {
+    const sys = await stateSys({ lastCheck: { at: Date.UTC(2026, 10, 28, 9, 0), outcome: "up", detail: "HTTP 200" } });
+    const t = makeCtx({ sys });
+    await statusCommand(t.ctx, parseArgs(["status"]));
+    expect(t.out[4]).toBe(
+      "Watchdog:  2026-11-28T09:00:00.000Z (3 h ago): up (HTTP 200). Warning: this is more than 30 minutes old; is the watchdog timer running?",
+    );
+  });
+
+  test("down while the network works: DOWN, exit 1; a hosts-list failure is shown, not fatal", async () => {
     const sys = await stateSys({ name: "mysite.anyone", alerts: ALERTS_ON });
     const t = makeCtx({
       sys,
       anyone: {
         probe: async () => ({ up: false, detail: "timeout after 60000ms" }),
+        networkCheck: async () => ({ state: "ok", detail: "hosts list from signer" }),
         fetchList: async () => {
           throw new Error("every signer unreachable");
         },
       },
     });
     expect(await statusCommand(t.ctx, parseArgs(["status"]))).toBe(1);
-    expect(t.out[0]).toBe("Site:      DOWN (timeout after 60000ms, checked through the Anyone network)");
-    expect(t.out[2]).toBe("Name:      mysite.anyone (could not fetch the hosts list: every signer unreachable)");
-    expect(t.out[3]).toBe("Watchdog:  has not run yet");
-    expect(t.out[5]).toBe("Alerts:    on (https://ntfy.sh)");
+    expect(t.out[1]).toBe("Site:      DOWN (timeout after 60000ms, checked through the Anyone network)");
+    expect(t.out[3]).toBe("Name:      mysite.anyone (could not fetch the hosts list: every signer unreachable)");
+    expect(t.out[4]).toBe("Watchdog:  has not run yet");
+    expect(t.out[6]).toBe("Alerts:    on (https://ntfy.sh)");
+  });
+
+  test("the network unreachable: could not check, not DOWN", async () => {
+    const t = makeCtx({
+      sys: await stateSys(),
+      anyone: {
+        probe: async () => ({ up: false, detail: "timeout" }),
+        networkCheck: async () => ({ state: "network", detail: "no signer answered" }),
+      },
+    });
+    expect(await statusCommand(t.ctx, parseArgs(["status"]))).toBe(1);
+    expect(t.out[1]).toBe("Site:      could not check (the Anyone network is not reachable from this server: no signer answered)");
+  });
+
+  test("the local client at fault: DOWN, naming anon@default", async () => {
+    const t = makeCtx({
+      sys: await stateSys(),
+      anyone: {
+        probe: async () => ({ up: false, detail: "timeout" }),
+        networkCheck: async () => ({ state: "local", detail: "anon's SOCKS port 127.0.0.1:9050 refuses connections" }),
+      },
+    });
+    expect(await statusCommand(t.ctx, parseArgs(["status"]))).toBe(1);
+    expect(t.out[1]).toBe("Site:      DOWN (anon@default is not running properly: anon's SOCKS port 127.0.0.1:9050 refuses connections)");
   });
 
   test("name states: none, not listed yet, pointing elsewhere", async () => {
     const none = makeCtx({ sys: await stateSys() });
     await statusCommand(none.ctx, parseArgs(["status"]));
-    expect(none.out[2]).toBe('Name:      none yet (see "sudo anyone-host name")');
+    expect(none.out[3]).toBe('Name:      none yet (see "sudo anyone-host name")');
     const absent = makeCtx({ sys: await stateSys({ name: "mysite.anyone" }), anyone: { fetchList: async () => list([]) } });
     await statusCommand(absent.ctx, parseArgs(["status"]));
-    expect(absent.out[2]).toBe("Name:      mysite.anyone (not on the hosts list yet)");
+    expect(absent.out[3]).toBe("Name:      mysite.anyone (not on the hosts list yet)");
     const other = makeCtx({
       sys: await stateSys({ name: "mysite.anyone" }),
       anyone: { fetchList: async () => list([{ domain: "mysite.anyone", address: OTHER }]) },
     });
     await statusCommand(other.ctx, parseArgs(["status"]));
-    expect(other.out[2]).toBe(`Name:      mysite.anyone (points to a different address: ${OTHER})`);
+    expect(other.out[3]).toBe(`Name:      mysite.anyone (points to a different address: ${OTHER})`);
   });
 
   test("explains a watchdog that cannot start (226/NAMESPACE)", async () => {
@@ -110,7 +150,7 @@ describe("status", () => {
     );
     const t = makeCtx({ sys });
     await statusCommand(t.ctx, parseArgs(["status"]));
-    expect(t.out.length).toBe(6);
+    expect(t.out.length).toBe(7);
   });
 
   test("before setup; needs root", async () => {
