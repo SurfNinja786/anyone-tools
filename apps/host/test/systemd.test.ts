@@ -30,10 +30,18 @@ describe("unit files", () => {
       "PrivateTmp=true",
       "PrivateDevices=true",
       "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+      "ProtectKernelLogs=yes",
+      "ProtectClock=yes",
+      "ProtectHostname=yes",
+      "RestrictSUIDSGID=yes",
+      "RestrictRealtime=yes",
+      "SystemCallArchitectures=native",
+      "UMask=0077",
     ]) {
       expect(u).toContain(`${line}\n`);
     }
     expect(u).not.toContain("[Install]"); // the timer starts it
+    expect(u).not.toMatch(/^MemoryDenyWriteExecute=/m); // it breaks Bun's JIT
   });
   test("the binary is called by its absolute path; the locks live in the unit's runtime directory", () => {
     expect(PATHS.binary).toBe("/usr/local/bin/anyone-host");

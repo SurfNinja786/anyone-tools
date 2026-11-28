@@ -40,6 +40,14 @@ ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077
+# No MemoryDenyWriteExecute: Bun's JIT needs writable, executable memory.
 `;
 }
 
