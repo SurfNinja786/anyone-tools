@@ -2,6 +2,20 @@
 
 This guide runs the checker against the real Anyone network, on your own machine. Use it to try a change before you deploy it, or just to see what the checker does.
 
+## 0. What you need first
+
+- **Bun 1.3.12.** Check with `bun --version`. To install that exact version: `curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.12"`.
+- **Node.js with `npx`**, only to start the Anyone client below. Check with `npx --version`. Any current Node.js LTS from https://nodejs.org works.
+- **The code**, with its dependencies installed:
+
+```bash
+git clone <your repo URL> ~/anyone-tools
+cd ~/anyone-tools
+bun install
+```
+
+If you already have the repo, run `bun install` again after each `git pull`.
+
 ## 1. Start an Anyone client
 
 The checker cannot reach `.anyone` sites by itself. It talks to them through a local Anyone client, the same way your browser does through AnyoneVPN.
@@ -10,7 +24,12 @@ The checker cannot reach `.anyone` sites by itself. It talks to them through a l
 npx @anyone-protocol/anyone-client
 ```
 
-Leave this terminal open. The client is ready when it prints `Bootstrapped 100%`. It listens on `127.0.0.1:9050` and runs as a client only. It does not run a relay.
+Leave this terminal open. It runs as a client only. It does not run a relay.
+
+**Confirm these two details on your first run**, since this guide hasn't been checked against every version of the client:
+
+- **When it's ready:** we expect it to print a line containing `Bootstrapped 100%`. If the wording is different, wait until it stops printing progress.
+- **Which port:** we expect it to listen on `127.0.0.1:9050`, the checker's default. If you're unsure, check from another terminal with `ss -ltn | grep 9050` (on a Mac: `lsof -iTCP:9050 -sTCP:LISTEN`). A line in the output means it is listening. If it uses a different port, pass that port to the checker with `SOCKS_PORT=<port>` (see step 4).
 
 ## 2. Run one round
 

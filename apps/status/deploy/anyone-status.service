@@ -2,7 +2,8 @@
 # Install: cp to /etc/systemd/system/, then systemctl daemon-reload && systemctl enable --now anyone-status
 [Unit]
 Description=Anyone network status checker
-After=network-online.target anon.service
+# anon@default is the real anon daemon; plain anon.service is only a oneshot wrapper.
+After=network-online.target anon@default.service
 Wants=network-online.target
 
 [Service]

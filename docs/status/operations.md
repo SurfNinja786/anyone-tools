@@ -15,8 +15,11 @@ The checker is a systemd service called `anyone-status`. systemd starts it at bo
 | Watch the log live | `journalctl -u anyone-status -f` (Ctrl+C to stop watching) |
 | Log for the last hour | `journalctl -u anyone-status --since "1 hour ago"` |
 | Only warnings and errors | `journalctl -u anyone-status -p warning` |
+| Same, by text (works on any log copy) | `journalctl -u anyone-status \| grep -E ' (WARN\|ERROR) '` |
 
-The checker depends on the Anyone client. If anything looks wrong, check it too: `systemctl status anon`, `journalctl -u anon` and anon's own log at `/var/log/anon/notices.log` (`tail -f /var/log/anon/notices.log`).
+The checker depends on the Anyone client. If anything looks wrong, check it too: `systemctl status anon@default`, `journalctl -u anon@default` and anon's own log at `/var/log/anon/notices.log` (`tail -f /var/log/anon/notices.log`). anon's real service is `anon@default`; plain `anon` is only a wrapper that always says active. Restarting with `systemctl restart anon` is fine, since it restarts the real service too.
+
+The `-p warning` filter works because the checker marks each line's priority for the journal when it runs under systemd. If you ever read a saved copy of the log, or the filter seems to miss lines, the `grep` version finds the same `WARN` and `ERROR` lines by their text.
 
 ## The Anyone client's config
 
@@ -37,7 +40,7 @@ A normal page has no banner. Otherwise you see one of these:
 |---|---|---|---|
 | `ok` | none | The checker fetched a fresh, verified hosts list and checked every site. | Nothing. |
 | `stale-list` | "Couldn't fetch a fresh hosts list. Using the last verified list." | The checker couldn't get a fresh list this round, so it checked the sites from the last list that passed verification and hasn't expired. The results are still real. | Usually nothing: Anyone's signers are briefly unreachable. If it lasts for hours, look in the log for `hosts list rejected`. |
-| `offline` | "Checker offline since ...". | The Anyone client on the server isn't working: its port is closed, or it is still connecting (every list fetch and every site failed). Nothing is recorded, so outages on the server don't count against the sites. | Check `systemctl status anon`. Restart it with `systemctl restart anon` if it is stuck. |
+| `offline` | "Checker offline since ...". | The Anyone client on the server isn't working: its port is closed, or it is still connecting (every list fetch and every site failed). Nothing is recorded, so outages on the server don't count against the sites. | Check `systemctl status anon@default`. Restart it with `systemctl restart anon` if it is stuck. |
 | `no-list` | "No verified hosts list available yet." | The checker has no usable list at all: none was ever fetched, or the last one expired, or the new one was rejected. | Normal for a few minutes after the first start. If it stays, read the log for `hosts list rejected` to see why. |
 
 ## Log lines to watch for
@@ -48,7 +51,7 @@ Every line starts with a timestamp and a level (`INFO`, `WARN` or `ERROR`).
 - **`checked 11 sites: 9 up`**: the result of a normal round.
 - **`hosts list rejected (signature): ...`**, and the same with `(digest)`, `(signer)` or `(bounds)`, at `ERROR` level: **the list that arrived failed its cryptographic checks. This can mean someone tampered with it.** The checker refuses it and keeps using the last good list. One-off errors can be a broken signer; if they repeat, tell Anyone's team and include the log lines.
 - **`hosts list rejected (fetch): ...`** at `WARN` level: no signer could be reached. Usually temporary. **`(expired)`** and **`(parse)`** mean a list arrived but was out of date or malformed. These are also warnings, not tampering.
-- **`anon SOCKS port unreachable; skipping round`**: the Anyone client isn't running or isn't listening on port 9050. Check `systemctl status anon`, then check `/etc/anon/anonrc` still has `SocksPort 127.0.0.1:9050` (see "The Anyone client's config" above).
+- **`anon SOCKS port unreachable; skipping round`**: the Anyone client isn't running or isn't listening on port 9050. Check `systemctl status anon@default`, then check `/etc/anon/anonrc` still has `SocksPort 127.0.0.1:9050` (see "The Anyone client's config" above).
 - **`list fetch and all probes failed; treating anon client as not bootstrapped`**: the client's port is open, but nothing gets through, which usually means anon is still connecting after a restart. If it lasts more than a few rounds, restart anon.
 - **`stored last_good_list is corrupt (...); deleted it`**: the saved copy of the last good list was damaged and has been thrown away. The checker fetches a new one on its next round, so this fixes itself. If it keeps happening, the database file may be damaged: see "Reset the database" below.
 - **`dropped malformed entries: [...]`**: the list contained some entries that aren't valid site addresses; they were skipped. Harmless.
@@ -100,13 +103,14 @@ Delete all three files together. A leftover `-wal` file from the old database co
 ```bash
 cd /opt/anyone-tools
 git pull
-bun install --production
+bun install --production --frozen-lockfile
 systemctl restart anyone-status
 journalctl -u anyone-status -f
 ```
 
-`git pull` gets the new code, `bun install` brings dependencies up to date, and the restart loads the new code. Watch the log until you see `checked N sites` to confirm the new version works. If the update changed `apps/status/deploy/anonrc.client`, install it again as described in "The Anyone client's config". If the update changed the service file (`apps/status/deploy/anyone-status.service`), also copy it again and reload systemd before the restart:
+`git pull` gets the new code, `bun install --frozen-lockfile` installs exactly the dependency versions in the repo's lockfile, and the restart loads the new code. Watch the log until you see `checked N sites` to confirm the new version works. If the update changed `apps/status/deploy/anonrc.client`, install it again as described in "The Anyone client's config". If the update changed the service file (`apps/status/deploy/anyone-status.service`), also copy it again and reload systemd before the restart:
 
 ```bash
+cd /opt/anyone-tools
 cp apps/status/deploy/anyone-status.service /etc/systemd/system/ && systemctl daemon-reload
 ```

@@ -18,22 +18,22 @@ At your domain registrar, create an `A` record for the status domain (for exampl
 
 ```bash
 apt update && apt install -y nginx certbot python3-certbot-nginx git curl unzip wget
-curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v1.3.12"
 /usr/local/bin/bun --version
 ```
 
-**Why:** nginx serves the page, certbot gets the HTTPS certificate, git fetches the code, and Bun runs the checker. Installing Bun under `/usr/local` puts it at `/usr/local/bin/bun`, which is the exact path the service file uses.
+**Why:** nginx serves the page, certbot gets the HTTPS certificate, git fetches the code, and Bun runs the checker. Installing Bun under `/usr/local` puts it at `/usr/local/bin/bun`, which is the exact path the service file uses. `bun-v1.3.12` pins the exact Bun version the code is tested with, so a new Bun release can't surprise you. The last line should print `1.3.12`.
 
 Then install the Anyone client (`anon`) from Anyone's apt repository. These are the same commands Anyone's own installer uses:
 
 ```bash
 . /etc/os-release
-wget -qO- https://deb.en.anyone.tech/anon.asc | sudo tee /etc/apt/trusted.gpg.d/anon.asc
-echo "deb [signed-by=/etc/apt/trusted.gpg.d/anon.asc] https://deb.en.anyone.tech anon-live-$VERSION_CODENAME main" | sudo tee /etc/apt/sources.list.d/anon.list
-sudo apt-get update && sudo apt-get install anon
+wget -qO- https://deb.en.anyone.tech/anon.asc | tee /etc/apt/trusted.gpg.d/anon.asc
+echo "deb [signed-by=/etc/apt/trusted.gpg.d/anon.asc] https://deb.en.anyone.tech anon-live-$VERSION_CODENAME main" | tee /etc/apt/sources.list.d/anon.list
+apt-get update && apt-get install -y anon
 ```
 
-**Why:** the first line loads your system's release name (for example `bookworm` or `noble`) into `$VERSION_CODENAME`, which the third line needs. The next two lines tell apt to trust Anyone's signing key and add their package repository. The last line installs `anon`. If your server has no `sudo` command, you are already root, so just leave out the word `sudo`.
+**Why:** the first line loads your system's release name (for example `bookworm` or `noble`) into `$VERSION_CODENAME`, which the third line needs. The next two lines tell apt to trust Anyone's signing key and add their package repository. The last line installs `anon`.
 
 **Do NOT run Anyone's `install.sh`; it configures a relay.** That script overwrites `/etc/anon/anonrc` with a relay setup (it opens a relay port and turns off the SOCKS port the checker needs). This server must be a client only. Step 4 gives anon the right config.
 
@@ -43,15 +43,19 @@ Check that it installed:
 
 ```bash
 anon --version
-systemctl status anon
+systemctl status anon@default
 ```
 
+The status should say **active (running)**. anon's real service is `anon@default`; plain `anon` is only a wrapper that always says active. So always check `anon@default` when you want to know whether anon is really working. (Restarting with `systemctl restart anon` is fine: it restarts the real service too.)
+
 ## 3. Get the code
+
+Replace `<your repo URL>` with the real address of the anyone-tools repository (for example `https://github.com/<owner>/anyone-tools.git`). If the repository is private, the server needs permission to read it: add a read-only **deploy key** (an SSH key made on the server, added in the repository's settings) and use the `git@github.com:...` address, or use an access token. Your Git host's help pages explain both.
 
 ```bash
 useradd --system --home /nonexistent --shell /usr/sbin/nologin anyone-status
 git clone <your repo URL> /opt/anyone-tools
-cd /opt/anyone-tools && bun install --production
+cd /opt/anyone-tools && bun install --production --frozen-lockfile
 mkdir -p /var/www/anyone-status
 chown anyone-status:anyone-status /var/www/anyone-status
 ```
@@ -59,26 +63,29 @@ chown anyone-status:anyone-status /var/www/anyone-status
 **Why:**
 
 - `useradd` creates a locked-down user that can't log in. The checker runs as this user, so a bug in it can't touch the rest of the system.
+- `--frozen-lockfile` installs exactly the dependency versions recorded in the repo's `bun.lock`, and stops with an error instead of quietly picking different ones.
 - `/var/www/anyone-status` is where the checker writes the page and where nginx reads it. It must exist before the service starts, because the service's sandbox only allows writing to folders that already exist.
 - You don't need to create `/var/lib/anyone-status` (where the database lives). systemd creates it automatically, with the right owner, the first time the service starts (that is the `StateDirectory=` line in the service file).
 
 ## 4. Configure the Anyone client
 
 ```bash
+cd /opt/anyone-tools
 cp /etc/anon/anonrc /etc/anon/anonrc.bak
 install -m 0644 apps/status/deploy/anonrc.client /etc/anon/anonrc
 systemctl restart anon
 sleep 60
+systemctl status anon@default
 cat /var/lib/anon/status/hostname
 ```
 
 **Why:**
 
-- The first line keeps a copy of the package's original config, in case you ever need to compare or go back.
-- The second line replaces the config with ours (`apps/status/deploy/anonrc.client`, which explains every line). It accepts the terms, opens the SOCKS port the checker uses at `127.0.0.1:9050` (only this machine may use it), explicitly turns off relaying and exiting, and creates the hidden service for the status page.
-- anon needs about a minute to connect and create the hidden-service keys.
+- The `cp` line keeps a copy of the package's original config, in case you ever need to compare or go back.
+- The `install` line replaces the config with ours (`apps/status/deploy/anonrc.client`, which explains every line). It accepts the terms, opens the SOCKS port the checker uses at `127.0.0.1:9050` (only this machine may use it), explicitly turns off relaying and exiting, and creates the hidden service for the status page.
+- anon needs about a minute to connect and create the hidden-service keys. `systemctl status anon@default` should say **active (running)**.
 
-The last command prints your `.anyone` address. Save it somewhere safe. If the file doesn't exist yet, wait another minute and try again, or read anon's log: `journalctl -u anon` and `/var/log/anon/notices.log`.
+The last command prints your `.anyone` address. Save it somewhere safe. If the file doesn't exist yet, wait another minute and try again, or read anon's log: `journalctl -u anon@default` and `/var/log/anon/notices.log`.
 
 **Check that it is a client only:**
 
@@ -91,35 +98,58 @@ You should see anon listening on `127.0.0.1:9050` and nothing else. In particula
 ## 5. Back up the hidden-service keys (do not skip this)
 
 ```bash
-tar czf /root/anyone-status-hs-keys.tgz -C /var/lib/anon status
+(umask 077; tar czf /root/anyone-status-hs-keys.tgz -C /var/lib/anon status)
 ```
+
+`umask 077` makes the backup file readable by root only, from the moment it is created.
 
 Copy that file off the server, to your computer or a password manager. For example, from your own computer:
 
 ```bash
 scp root@<VPS IP>:/root/anyone-status-hs-keys.tgz .
+chmod 600 anyone-status-hs-keys.tgz
 ```
+
+If your server doesn't allow logging in as root over SSH (many providers turn it off), `scp` as root won't work. Instead, on the server, copy the file to your own user and hand it over: `install -m 600 -o <your user> /root/anyone-status-hs-keys.tgz /home/<your user>/`, then run `scp <your user>@<VPS IP>:anyone-status-hs-keys.tgz .` from your computer. Delete that extra copy from your home folder afterwards too.
+
+Once you have checked the copy on your computer opens (`tar tzf anyone-status-hs-keys.tgz` lists `status/...` files), delete the server copy: `rm /root/anyone-status-hs-keys.tgz`. The live keys stay in `/var/lib/anon/status`; a spare copy lying around on the server only adds a second place to steal them from.
 
 **Why:** whoever has these keys controls the `.anyone` address. **If you lose them (for example, the VPS is deleted), the address is gone forever**, and any `.anyone` name you pointed at it stops working. Keep the backup private: anyone who gets it can impersonate your status page.
 
-To restore on a new server: stop anon, unpack the file into `/var/lib/anon` (`tar xzf anyone-status-hs-keys.tgz -C /var/lib/anon`), give the folder back to anon's user (check the owner of `/var/lib/anon`, then `chown -R <that user>: /var/lib/anon/status && chmod 700 /var/lib/anon/status`), and start anon again.
+To restore on a new server (after step 4): stop anon (`systemctl stop anon`), unpack the backup into anon's folder, give it back to anon's user, and start anon again:
+
+```bash
+tar xzf anyone-status-hs-keys.tgz -C /var/lib/anon
+chown -R debian-anon:debian-anon /var/lib/anon/status && chmod 700 /var/lib/anon/status
+systemctl start anon
+```
 
 ## 6. Configure nginx and TLS
+
+First make sure the web ports are open. If your VPS provider has a firewall in its control panel, allow incoming TCP ports **80** and **443** there. If you use `ufw` on the server, run `ufw allow 80/tcp && ufw allow 443/tcp`. Port 9050 and 8090 must **not** be opened: they are for this machine only.
 
 Replace `status.example.com` with your real domain in both commands:
 
 ```bash
+cd /opt/anyone-tools
+rm -f /etc/nginx/sites-enabled/default
 sed "s/STATUS_DOMAIN/status.example.com/" apps/status/deploy/nginx-anyone-status.conf > /etc/nginx/sites-available/anyone-status
 ln -s /etc/nginx/sites-available/anyone-status /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
 certbot --nginx -d status.example.com
 ```
 
-**Why:** the config has two parts. One listens only on `127.0.0.1:8090`, where anon delivers hidden-service visitors. The other answers your public domain. Both serve only the page and `status.json`, and return "not found" for everything else. `nginx -t` checks the config for mistakes before reloading, so a typo can't take nginx down. certbot then gets a free HTTPS certificate and adds it to the public part.
+**Why:**
+
+- Removing nginx's `default` site stops it from showing the "Welcome to nginx" page to visitors who reach the server by IP address or a wrong name.
+- Our config has two parts. One listens only on `127.0.0.1:8090`, where anon delivers hidden-service visitors. The other answers your public domain. Both serve only the page and `status.json`, and return "not found" for everything else.
+- `nginx -t` checks the config for mistakes before reloading, so a typo can't take nginx down.
+- certbot then gets a free HTTPS certificate and adds it to the public part. It asks a few questions the first time: an **email address** (Let's Encrypt only uses it to warn you about expiring certificates), whether you **agree to their terms** (answer yes), and whether to share your email with the EFF (your choice). If it asks whether to **redirect** HTTP to HTTPS, choose redirect. Certificates renew automatically.
 
 ## 7. Settings (optional)
 
 ```bash
+cd /opt/anyone-tools
 cp apps/status/deploy/anyone-status.env.example /etc/anyone-status.env
 ```
 
@@ -128,6 +158,7 @@ cp apps/status/deploy/anyone-status.env.example /etc/anyone-status.env
 ## 8. Start the checker
 
 ```bash
+cd /opt/anyone-tools
 cp apps/status/deploy/anyone-status.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now anyone-status
@@ -149,7 +180,7 @@ To give the hidden service a short name like `status.anyone`, follow `docs/statu
 ## Updating later
 
 ```bash
-cd /opt/anyone-tools && git pull && bun install --production && systemctl restart anyone-status
+cd /opt/anyone-tools && git pull && bun install --production --frozen-lockfile && systemctl restart anyone-status
 ```
 
 ## Privacy note
