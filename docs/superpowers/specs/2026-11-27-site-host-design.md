@@ -123,7 +123,14 @@ apps/host/
     Revised 2026-11-28: the Anyone network's consensus currently has no exit
     relays ("Anon can only build internal paths"), so clearnet services cannot
     be reached through it. Setup shows this warning before enabling: "ntfy.sh
-    will see this server's IP address. Visitors to your site still cannot."
+    will see this server's IP address, and can see when your site goes down,
+    which could let it link this server to your site. Visitors still cannot see
+    your IP. To avoid this, use a ntfy server with a .anyone address." (Revised
+    2026-11-28, Phase 4 review: the timing of alerts is itself a link.)
+  - Every alert, the test alert included, is the same generic text: title
+    "Server alert", body "Your server needs attention. Log in and check its
+    status." It never names the site, the network or the software, and both
+    routes send `User-Agent: ntfy`.
   - **Custom server URL** (`--server`): if its host ends in `.anyone`, the
     alert is sent through SOCKS over plain HTTP to the hidden service, so the
     IP stays hidden. Any other host is sent directly over HTTPS, with the
@@ -148,22 +155,38 @@ apps/host/
 
 ## Watchdog logic
 
-Every 10 minutes:
+Every 10 minutes (revised 2026-11-28 after the Phase 4 review: a stuck local
+anon looked exactly like a network outage, and restarts had no backoff):
 
 1. Fetch the site through SOCKS, with a 60 s timeout and one retry. If it is up,
-   record it and stop.
-2. If the site is down, fetch the Anyone hosts list through `packages/hosts-list`.
-   If that fails too, the network or the local client is the problem: log
-   "network issue" and stop, with no restart and no alert.
-3. If the network is fine, restart `anon` and `nginx`, wait 2 minutes, and check
-   again.
-4. If the site is still down and alerts are on, send an ntfy alert. Send at most
+   record it, reset the network streak and the restart backoff, and stop.
+2. If the site is down, check the local client first: anon's SOCKS port
+   (127.0.0.1:9050) must accept a connection and `anon@default` must be active.
+   If either fails, it is a **local-client fault**: go to step 3 and restart
+   anon only.
+3. Otherwise fetch the Anyone hosts list through `packages/hosts-list`. A signer
+   that answers at all (any HTTP status) proves the network works. If no signer
+   answers, log "network issue" and stop, with no restart and no alert, and
+   count it. After 6 network issues in a row (about an hour), the next one is
+   treated as a local-client fault.
+4. If the network is fine, restart `anon` and `nginx` (for a local-client fault,
+   `anon` only), wait 2 minutes, and check again. A restart is skipped while the
+   restart backoff runs: 30 minutes after a restart that did not fix the site,
+   doubling after each further one, at most 4 hours, reset once the site is up.
+   A skipped restart still gets the re-check and the alert logic.
+5. If the site is still down and alerts are on, send an ntfy alert. Send at most
    one alert per 6 hours.
+
+A clock that steps backwards never blocks a restart or an alert. Only one watchdog
+run happens at a time (a run that finds another in progress exits at once).
 
 ## Distribution
 
-- **Releases:** GitHub Releases on the project repo, containing both binaries and
-  a `SHA256SUMS` file.
+- **Releases:** GitHub Releases on the project repo, containing both binaries, a
+  `SHA256SUMS` file and `SHA256SUMS.sig`, a raw 64-byte Ed25519 signature over
+  SHA256SUMS made with an offline key the owner keeps (added 2026-11-28, Phase 4
+  review). The public key is built into the binary (`RELEASE_PUBLIC_KEY`), and
+  `update` checks the signature before it trusts any hash.
 - **`install.sh`:** a short script kept readable on purpose. It detects the
   architecture, downloads the binary, verifies it against `SHA256SUMS`, installs
   it to `/usr/local/bin/anyone-host` and prints the next step. The docs also
@@ -203,11 +226,12 @@ on the site.*"
 | Existing anon config | Back it up, then merge in the block. Never overwrite it. |
 | Port in use | Choose the next free port and record it in state. |
 | Hidden service is slow to publish | Show progress and wait up to 5 minutes, then tell the user to check later with `status`. |
-| Site is down but the network is up | Restart, re-check, then send an alert (capped). |
-| The network or client is down | Log it. No restart and no alert. |
+| Site is down but the network is up | Restart (with backoff), re-check, then send an alert (capped). |
+| The local client is stuck (SOCKS refused, anon not active) | Restart anon (with backoff), re-check, then alert (capped). |
+| The network is down | Log it. No restart and no alert, unless it lasts 6 runs in a row: then it is handled as a stuck local client. |
 | ntfy is unreachable | Log it and retry on the next run. |
 | The scan finds risky content | Warn with the list of findings and require `--force`. |
-| `update` checksum mismatch | Abort and keep the current binary. |
+| `update` checksum or signature mismatch | Abort and keep the current binary. |
 | `uninstall` | Offer a backup, then confirm twice before deleting the keys. |
 
 ## Testing
