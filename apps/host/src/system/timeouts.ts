@@ -36,6 +36,8 @@ export const TIMEOUTS = {
   aptInstall: 20 * 60_000,
   /** debconf-set-selections fails at once on a locked database; it never waits. */
   debconf: 60_000,
+  /** `<new binary> --version` during update, before it replaces the old one. */
+  newBinaryVersion: 30_000,
 } as const;
 
 /** Pause between apt-get attempts while a lists or archives lock is held. */
