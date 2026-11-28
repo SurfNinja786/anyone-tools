@@ -1,3 +1,4 @@
+import { sanitizeLogLine } from "@anyone-tools/common";
 import { PATHS } from "../paths";
 import { ensureStateDir } from "../state";
 import { ExecError, readTextIfExists, run, type Sys, writeFileAtomic } from "../sys";
@@ -122,7 +123,7 @@ function settings(text: string): Setting[] {
     if (rest.startsWith('"') && quoted === null) {
       // Fail closed: never fall back to the raw text of a value anyone-host cannot read.
       throw new AnonrcError(
-        `${PATHS.anonrc} has a quoted value anyone-host can't read (an unterminated quote or a bad escape): ${line}. ` +
+        `${PATHS.anonrc} has a quoted value anyone-host can't read (an unterminated quote or a bad escape): ${sanitizeLogLine(line)}. ` +
           `Fix the quotes on that line, then run setup again.`,
       );
     }
@@ -187,28 +188,28 @@ function refuseUnsafe(text: string): void {
   const continued = findContinuations(text);
   if (continued.length > 0) {
     throw new AnonrcError(
-      `${PATHS.anonrc} has ${continued.join("; ")}. anyone-host can't check line continuations in anonrc; ` +
+      `${PATHS.anonrc} has ${continued.map(sanitizeLogLine).join("; ")}. anyone-host can't check line continuations in anonrc; ` +
         `join the line and run setup again.`,
     );
   }
   const includes = findIncludes(text);
   if (includes.length > 0) {
     throw new AnonrcError(
-      `${PATHS.anonrc} has ${includes.join("; ")}. anyone-host can't check included files for relay settings. ` +
+      `${PATHS.anonrc} has ${includes.map(sanitizeLogLine).join("; ")}. anyone-host can't check included files for relay settings. ` +
         `Remove the %include or move those settings into anonrc, then run setup again.`,
     );
   }
   const relay = findRelaySettings(text);
   if (relay.length > 0) {
     throw new AnonrcError(
-      `${PATHS.anonrc} has relay settings (${relay.join("; ")}). A hidden service on a relay machine can be linked ` +
+      `${PATHS.anonrc} has relay settings (${relay.map(sanitizeLogLine).join("; ")}). A hidden service on a relay machine can be linked ` +
         `to the relay's public IP, so anyone-host only runs next to a client-only anon. Remove these lines, or use another machine.`,
     );
   }
   const open = findNonAnonymousSettings(text);
   if (open.length > 0) {
     throw new AnonrcError(
-      `${PATHS.anonrc} has ${open.join("; ")}. That makes hidden services non-anonymous: it would reveal this server's ` +
+      `${PATHS.anonrc} has ${open.map(sanitizeLogLine).join("; ")}. That makes hidden services non-anonymous: it would reveal this server's ` +
         `location (its IP address). Remove these lines, then run setup again.`,
     );
   }
@@ -227,7 +228,7 @@ function linesAfterBlockWarning(text: string): string[] {
   const key = (first.split(/\s+/)[0] ?? "").toLowerCase().replace(/^[+/]/, "");
   if (!key.startsWith("hiddenservice") || key === "hiddenservicedir") return [];
   return [
-    `"${first}" came right after the anyone-host block in ${PATHS.anonrc}, so anon applied it to the anyone-host hidden service. ` +
+    `"${sanitizeLogLine(first)}" came right after the anyone-host block in ${PATHS.anonrc}, so anon applied it to the anyone-host hidden service. ` +
       `The block is now at the end of the file; check that this line still belongs to the HiddenServiceDir above it.`,
   ];
 }

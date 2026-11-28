@@ -275,6 +275,12 @@ describe("applyAnonrc", () => {
     expect((await applyAnonrc(sysWith('ORPort "0" # c\n'), 8091)).changed).toBe(true);
   });
 
+  test("control characters from anonrc lines are escaped in error messages", async () => {
+    await expect(applyAnonrc(sysWith("ORPort 9001 # \x1b[2J\n"), 8091)).rejects.toThrow("relay settings (ORPort 9001 # \\x1b[2J)");
+    await expect(applyAnonrc(sysWith('ORPort "0\x1b]0;x\n'), 8091)).rejects.toThrow('ORPort "0\\x1b]0;x.');
+    await expect(applyAnonrc(sysWith("%include /x\x07\n"), 8091)).rejects.toThrow("has %include /x\\x07.");
+  });
+
   test("refuses escaped non-anonymous values and an unterminated quote, changing nothing", async () => {
     await expect(applyAnonrc(sysWith('HiddenServiceNonAnonymousMode "\\61"\n'), 8091)).rejects.toThrow(/reveal this server's location/);
     await expect(applyAnonrc(sysWith('HiddenServiceNonAnonymousMode "\\X31"\n'), 8091)).rejects.toThrow(/reveal this server's location/);
