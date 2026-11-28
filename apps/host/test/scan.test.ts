@@ -30,6 +30,12 @@ describe("isExternalUrl", () => {
     ["mailto:me@example.com", false],
     ["data:image/png;base64,AAAA", false],
     ["http://[::1", true],
+    ["\\\\host/a.png", true], // \\host: browsers read backslashes as slashes
+    ["/\\host/a.png", true],
+    ["ht\ttps://x.example", true], // tabs, CR and LF are stripped from URLs
+    ["\n//x.example/a.png", true],
+    ["\x01https://x.example", true], // leading control characters are stripped
+    ["img\\a.png", false],
   ];
   for (const [url, ext] of cases) test(`${JSON.stringify(url)} -> ${ext}`, () => expect(isExternalUrl(url)).toBe(ext));
 });
@@ -42,7 +48,50 @@ describe("extractHtmlUrls", () => {
     expect(extractHtmlUrls(html)).toEqual({
       resources: ["https://fonts.example/css", "https://cdn.example/a.js", "a.png", "https://img.example/b.png", "https://v.example/p.jpg"],
       links: ["https://example.com/page", "https://example.org"],
+      redirects: [],
     });
+  });
+
+  test("a > inside a quoted value does not end the tag", () => {
+    expect(extractHtmlUrls(`<img alt="a > b" src="https://cdn.example/a.png">`).resources).toEqual(["https://cdn.example/a.png"]);
+    expect(extractHtmlUrls(`<img alt='a > b' src=https://cdn.example/b.png>`).resources).toEqual(["https://cdn.example/b.png"]);
+  });
+
+  test("a / separates attributes, as it does in browsers", () => {
+    expect(extractHtmlUrls(`<img/src="https://cdn.example/a.png">`).resources).toEqual(["https://cdn.example/a.png"]);
+    expect(extractHtmlUrls(`<img alt="x"/src="https://cdn.example/b.png"/>`).resources).toEqual(["https://cdn.example/b.png"]);
+  });
+
+  test("a src= inside another attribute's quoted value is not an attribute", () => {
+    expect(extractHtmlUrls(`<img data-note="src=https://x.example" src="ok.png">`).resources).toEqual(["ok.png"]);
+  });
+
+  test("HTML entities in values are decoded, with or without the semicolon", () => {
+    expect(extractHtmlUrls(`<img src="https&#58;//x.example/a.png">`).resources).toEqual(["https://x.example/a.png"]);
+    expect(extractHtmlUrls(`<img src="&#x2F;&#x2F;host.example/a.png">`).resources).toEqual(["//host.example/a.png"]);
+    expect(extractHtmlUrls(`<img src="https&colon;&sol;&sol;x.example&#47b.png">`).resources).toEqual(["https://x.example/b.png"]);
+    expect(extractHtmlUrls(`<a href="?a=1&amp;b=2&lt;&gt;&quot;&apos;">`).links).toEqual([`?a=1&b=2<>"'`]);
+    expect(extractHtmlUrls(`<img src="&#99999999;&#0;x">`).resources).toEqual(["\uFFFD\uFFFDx"]);
+  });
+
+  test("a meta refresh is a redirect", () => {
+    expect(extractHtmlUrls(`<meta http-equiv="Refresh" content="0; url='https://x.example/'">`).redirects).toEqual(["https://x.example/"]);
+    expect(extractHtmlUrls(`<META HTTP-EQUIV=refresh CONTENT="5;URL=https://y.example">`).redirects).toEqual(["https://y.example"]);
+    expect(extractHtmlUrls(`<meta http-equiv="refresh" content="30">`).redirects).toEqual([]);
+    expect(extractHtmlUrls(`<meta name="refresh" content="0;url=https://z.example">`).redirects).toEqual([]);
+  });
+
+  test("an unterminated quote ends the scan, as it ends the page in a browser", () => {
+    expect(extractHtmlUrls(`<img src="https://a.example/1.png"><p title="oops <img src=https://b.example/2.png>`).resources).toEqual([
+      "https://a.example/1.png",
+    ]);
+  });
+
+  test("stays linear on pathological input and still finds a resource after it", () => {
+    const html = `${'<a"x"'.repeat(1_000_000)}><img src="https://late.example/b.png">`;
+    const started = performance.now();
+    expect(extractHtmlUrls(html).resources).toEqual(["https://late.example/b.png"]);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 });
 
@@ -146,6 +195,28 @@ describe("scanSite reads only what the walk saw, inside the resolved folder", ()
     const tree = await walkSource(sys, "/s");
     sys.seedFile("/s/style.css", new Uint8Array(5 * 1024 * 1024 + 1));
     await expect(scanSite(sys, "/s", { tree })).rejects.toThrow(SourceChangedError);
+  });
+});
+
+describe("redirects and encoded URLs in pages", () => {
+  test("an external meta refresh is a warning; encoded and backslashed resources are found", async () => {
+    const sys = new FakeSys().seedFile(
+      "/s/index.html",
+      `<meta http-equiv="refresh" content="0;url=https://away.example/"><img alt="a > b" src="https://cdn.example/a.png">
+<img/src="https&#58;//x.example/b.png"><img src="&#x2F;&#x2F;host.example/c.png"><img src="\\\\host.example/d.png">
+<meta http-equiv="refresh" content="0;url=other.html">`,
+    );
+    const fs = await scanSite(sys, "/s");
+    expect(fs.map((f) => `${f.level} ${f.kind} ${f.detail}`)).toEqual([
+      "warn external-resource https://cdn.example/a.png",
+      "warn external-resource https://x.example/b.png",
+      "warn external-resource //host.example/c.png",
+      "warn external-resource \\\\host.example/d.png",
+      "warn external-redirect https://away.example/",
+    ]);
+    expect(formatFindings(fs.slice(-1))).toBe(
+      "  ! index.html: https://away.example/ (sends visitors off the Anyone network without a click)",
+    );
   });
 });
 

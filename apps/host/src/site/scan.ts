@@ -7,6 +7,7 @@ import { asSourceChanged, dotAncestor, SYMLINK_RULE, symlinkTargetAllowed, walkS
 export type FindingKind =
   | "external-resource"
   | "external-link"
+  | "external-redirect"
   | "tracker"
   | "gps"
   | "image-unreadable"
@@ -74,7 +75,11 @@ const EXTERNAL_SCHEMES = new Set(["http:", "https:", "ws:", "wss:", "ftp:"]);
 
 /** True for a URL that loads from (or links to) the normal internet rather than a .anyone host. */
 export function isExternalUrl(raw: string): boolean {
-  const u = raw.trim();
+  // As browsers read a URL: tabs and newlines removed, "\\" taken as "/", outer controls and spaces trimmed.
+  const u = raw
+    .replace(/[\t\r\n]/g, "")
+    .replace(/\\/g, "/")
+    .replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "");
   const absolute = u.startsWith("//") ? `http:${u}` : u;
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(absolute)?.[1];
   if (!scheme || !EXTERNAL_SCHEMES.has(`${scheme.toLowerCase()}:`)) return false;
@@ -86,18 +91,126 @@ export function isExternalUrl(raw: string): boolean {
   }
 }
 
-const TAG = /<([a-zA-Z][a-zA-Z0-9:-]*)\b([^>]*)>/g;
-const ATTR = /(?:^|\s)(src|href|srcset|imagesrcset|poster|data|action|formaction|background|xlink:href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  colon: ":",
+  sol: "/",
+  Tab: "\t",
+  NewLine: "\n",
+};
+const ENTITY = /&(?:#(\d{1,10})|#[xX]([0-9a-fA-F]{1,8})|(amp|lt|gt|quot|apos|colon|sol|Tab|NewLine));?/g;
 
-/** URLs in HTML attributes. <a>/<area> href are navigation ("links"); everything else loads ("resources"). */
-export function extractHtmlUrls(html: string): { resources: string[]; links: string[] } {
+/** Decodes the entities that can hide a URL's scheme or slashes, with or without the semicolon. */
+export function decodeEntities(v: string): string {
+  return v.replace(ENTITY, (_, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
+    if (name !== undefined) return NAMED_ENTITIES[name]!;
+    const cp = dec !== undefined ? Number(dec) : parseInt(hex!, 16);
+    return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? "�" : String.fromCodePoint(cp);
+  });
+}
+
+interface HtmlTag {
+  /** Lowercased. */
+  name: string;
+  /** Lowercased names; raw (not yet decoded) values. */
+  attrs: [string, string][];
+}
+
+const isSpace = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+const isLetter = (c: string | undefined) => c !== undefined && /[a-zA-Z]/.test(c);
+
+/**
+ * Start tags and their attributes, read the way a browser's tokenizer does, in one linear pass:
+ * a ">" inside a quoted value does not end the tag, "/" separates attributes, and an unterminated
+ * quoted value runs to the end of the file (a browser drops that tag and renders nothing after it).
+ * Hand-written rather than a regex: a quote-aware regex backtracks on input such as many '<a"x"'
+ * and, past a few MB, JavaScriptCore silently returns no match, hiding later tags.
+ */
+export function* htmlTags(html: string): Generator<HtmlTag> {
+  const n = html.length;
+  let i = 0;
+  while ((i = html.indexOf("<", i)) >= 0) {
+    let j = i + 1;
+    if (!isLetter(html[j])) {
+      i = j;
+      continue;
+    }
+    const nameStart = j;
+    while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") j++;
+    const tag: HtmlTag = { name: html.slice(nameStart, j).toLowerCase(), attrs: [] };
+    for (;;) {
+      while (j < n && (isSpace(html[j]) || html[j] === "/")) j++;
+      if (j >= n) return; // end of file inside a tag
+      if (html[j] === ">") {
+        j++;
+        break;
+      }
+      const attrStart = j++; // a first "=" belongs to the name
+      while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">" && html[j] !== "=") j++;
+      const attr = html.slice(attrStart, j).toLowerCase();
+      while (j < n && isSpace(html[j])) j++;
+      let value = "";
+      if (html[j] === "=") {
+        j++;
+        while (j < n && isSpace(html[j])) j++;
+        const q = html[j];
+        if (q === '"' || q === "'") {
+          const end = html.indexOf(q, j + 1);
+          if (end < 0) return; // unterminated: the rest of the file is this value
+          value = html.slice(j + 1, end);
+          j = end + 1;
+        } else {
+          const start = j;
+          while (j < n && !isSpace(html[j]) && html[j] !== ">") j++;
+          value = html.slice(start, j);
+        }
+      }
+      tag.attrs.push([attr, value]);
+    }
+    yield tag;
+    i = j;
+  }
+}
+
+const URL_ATTRS = new Set(["src", "href", "srcset", "imagesrcset", "poster", "data", "action", "formaction", "background", "xlink:href"]);
+
+/** The URL in a meta refresh's content ("5; url='x'"), or null when it only reloads the page. */
+function refreshUrl(content: string): string | null {
+  const m = /^\s*[\d.]*\s*[;,]?\s*(?:url\s*=\s*)?(.*)$/is.exec(content);
+  let url = (m?.[1] ?? "").trim();
+  if ((url.startsWith("'") || url.startsWith('"')) && url.length > 0) {
+    const q = url[0]!;
+    url = url.slice(1);
+    const end = url.indexOf(q);
+    if (end >= 0) url = url.slice(0, end);
+  }
+  return url || null;
+}
+
+/**
+ * URLs in HTML attributes, entity-decoded. <a>/<area> href are navigation ("links"); a meta
+ * refresh navigates without a click ("redirects"); everything else loads ("resources").
+ */
+export function extractHtmlUrls(html: string): { resources: string[]; links: string[]; redirects: string[] } {
   const resources: string[] = [];
   const links: string[] = [];
-  for (const tag of html.matchAll(TAG)) {
-    const name = tag[1]!.toLowerCase();
-    for (const a of tag[2]!.matchAll(ATTR)) {
-      const attr = a[1]!.toLowerCase();
-      const value = (a[2] ?? a[3] ?? a[4] ?? "").trim();
+  const redirects: string[] = [];
+  for (const { name, attrs } of htmlTags(html)) {
+    if (name === "meta") {
+      const equiv = attrs.find(([a]) => a === "http-equiv");
+      const content = attrs.find(([a]) => a === "content");
+      if (equiv && content && decodeEntities(equiv[1]).trim().toLowerCase() === "refresh") {
+        const url = refreshUrl(decodeEntities(content[1]));
+        if (url) redirects.push(url);
+      }
+    }
+    for (const [attr, raw] of attrs) {
+      if (!URL_ATTRS.has(attr)) continue;
+      const value = decodeEntities(raw).trim();
       if (!value) continue;
       if (attr === "srcset" || attr === "imagesrcset") {
         for (const part of value.split(",")) {
@@ -111,7 +224,7 @@ export function extractHtmlUrls(html: string): { resources: string[]; links: str
       }
     }
   }
-  return { resources, links };
+  return { resources, links, redirects };
 }
 
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)/gi;
@@ -141,10 +254,11 @@ function textFindings(file: string, text: string): Finding[] {
   const isHtml = HTML_EXT.test(file);
   const isJs = JS_EXT.test(file);
   if (isHtml) {
-    const { resources, links } = extractHtmlUrls(text);
+    const { resources, links, redirects } = extractHtmlUrls(text);
     for (const url of resources) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-resource", file, detail: url });
     out.push(...trackerFindings(file, text));
     for (const url of extractCssUrls(text)) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-resource", file, detail: url });
+    for (const url of redirects) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-redirect", file, detail: url });
     for (const url of links) if (isExternalUrl(url)) out.push({ level: "info", kind: "external-link", file, detail: url });
   } else if (CSS_EXT.test(file)) {
     for (const url of extractCssUrls(text)) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-resource", file, detail: url });
@@ -228,7 +342,7 @@ export function blockingFindings(findings: Finding[]): Finding[] {
 export function formatFindings(findings: Finding[]): string {
   const line = (f: Finding) =>
     f.level === "warn"
-      ? `  ! ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}`
+      ? `  ! ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${f.kind === "external-redirect" ? " (sends visitors off the Anyone network without a click)" : ""}`
       : `  i ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${f.kind === "external-link" ? " (visitors who click it leave the Anyone network)" : ""}`;
   return [...blockingFindings(findings), ...findings.filter((f) => f.level === "info")].map(line).join("\n");
 }
