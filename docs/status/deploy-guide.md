@@ -17,21 +17,34 @@ At your domain registrar, create an `A` record for the status domain (for exampl
 ## 2. Install the packages
 
 ```bash
-apt update && apt install -y nginx certbot python3-certbot-nginx git curl unzip
+apt update && apt install -y nginx certbot python3-certbot-nginx git curl unzip wget
 curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash
 /usr/local/bin/bun --version
 ```
 
 **Why:** nginx serves the page, certbot gets the HTTPS certificate, git fetches the code, and Bun runs the checker. Installing Bun under `/usr/local` puts it at `/usr/local/bin/bun`, which is the exact path the service file uses.
 
-Then install the Anyone client (`anon`) from Anyone's own apt repository. Follow the official instructions at **https://docs.anyone.io** (look for the Linux / Debian install of the anon client). This guide doesn't copy those commands here because Anyone may change them, and an outdated copy could install the wrong thing. When it's installed, check it:
+Then install the Anyone client (`anon`) from Anyone's apt repository. These are the same commands Anyone's own installer uses:
+
+```bash
+. /etc/os-release
+wget -qO- https://deb.en.anyone.tech/anon.asc | sudo tee /etc/apt/trusted.gpg.d/anon.asc
+echo "deb [signed-by=/etc/apt/trusted.gpg.d/anon.asc] https://deb.en.anyone.tech anon-live-$VERSION_CODENAME main" | sudo tee /etc/apt/sources.list.d/anon.list
+sudo apt-get update && sudo apt-get install anon
+```
+
+**Why:** the first line loads your system's release name (for example `bookworm` or `noble`) into `$VERSION_CODENAME`, which the third line needs. The next two lines tell apt to trust Anyone's signing key and add their package repository. The last line installs `anon`. If your server has no `sudo` command, you are already root, so just leave out the word `sudo`.
+
+**Do NOT run Anyone's `install.sh`; it configures a relay.** That script overwrites `/etc/anon/anonrc` with a relay setup (it opens a relay port and turns off the SOCKS port the checker needs). This server must be a client only. Step 4 gives anon the right config.
+
+**Accepting the terms:** during the install, the package may show a prompt asking you to accept the Anyone network terms. Answer yes; anon won't run without it. If you'd rather not get a prompt (for example, in a script), pre-seed the answer as Anyone's docs describe: https://docs.anyone.io/relay/installation-and-usage/update-and-accept-terms. Our config file in step 4 also contains `AgreeToTerms 1`.
+
+Check that it installed:
 
 ```bash
 anon --version
 systemctl status anon
 ```
-
-You only need the client. Do not set it up as a relay: skip any steps about ORPort, exit policy or relay registration.
 
 ## 3. Get the code
 
@@ -52,15 +65,28 @@ chown anyone-status:anyone-status /var/www/anyone-status
 ## 4. Configure the Anyone client
 
 ```bash
-cat apps/status/deploy/anonrc.snippet >> /etc/anon/anonrc
+cp /etc/anon/anonrc /etc/anon/anonrc.bak
+install -m 0644 apps/status/deploy/anonrc.client /etc/anon/anonrc
 systemctl restart anon
 sleep 60
 cat /var/lib/anon/status/hostname
 ```
 
-**Why:** the snippet turns on the local SOCKS port the checker uses (`127.0.0.1:9050`, reachable only from this machine) and creates the hidden service. anon needs about a minute to connect and create the hidden-service keys.
+**Why:**
 
-The last command prints your `.anyone` address. Save it somewhere safe. If the file doesn't exist yet, wait another minute and try again, or check `journalctl -u anon` for errors.
+- The first line keeps a copy of the package's original config, in case you ever need to compare or go back.
+- The second line replaces the config with ours (`apps/status/deploy/anonrc.client`, which explains every line). It accepts the terms, opens the SOCKS port the checker uses at `127.0.0.1:9050` (only this machine may use it), explicitly turns off relaying and exiting, and creates the hidden service for the status page.
+- anon needs about a minute to connect and create the hidden-service keys.
+
+The last command prints your `.anyone` address. Save it somewhere safe. If the file doesn't exist yet, wait another minute and try again, or read anon's log: `journalctl -u anon` and `/var/log/anon/notices.log`.
+
+**Check that it is a client only:**
+
+```bash
+ss -ltnp | grep anon
+```
+
+You should see anon listening on `127.0.0.1:9050` and nothing else. In particular, nothing on port `9001` (the relay port), and nothing on `0.0.0.0` or `*`. If you see 9001, the config wasn't replaced: repeat the `install` command above and restart anon.
 
 ## 5. Back up the hidden-service keys (do not skip this)
 

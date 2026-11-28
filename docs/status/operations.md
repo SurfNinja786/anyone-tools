@@ -16,7 +16,16 @@ The checker is a systemd service called `anyone-status`. systemd starts it at bo
 | Log for the last hour | `journalctl -u anyone-status --since "1 hour ago"` |
 | Only warnings and errors | `journalctl -u anyone-status -p warning` |
 
-The checker depends on the Anyone client. If anything looks wrong, check it too: `systemctl status anon` and `journalctl -u anon`.
+The checker depends on the Anyone client. If anything looks wrong, check it too: `systemctl status anon`, `journalctl -u anon` and anon's own log at `/var/log/anon/notices.log` (`tail -f /var/log/anon/notices.log`).
+
+## The Anyone client's config
+
+anon reads `/etc/anon/anonrc`. On this server that file is a copy of `apps/status/deploy/anonrc.client` from the repo, which is a complete client-only config (comments in it explain each line). The package's original file is saved at `/etc/anon/anonrc.bak`.
+
+- **Change the config in the repo, not only on the server**, then install it again: `install -m 0644 /opt/anyone-tools/apps/status/deploy/anonrc.client /etc/anon/anonrc && systemctl restart anon`. That way the server and the repo never drift apart.
+- **Never run Anyone's `install.sh` on this server.** It overwrites `/etc/anon/anonrc` with a relay config. If that ever happens, reinstall our file with the command above.
+- **Check it is still a client only:** `ss -ltnp | grep anon` should show only `127.0.0.1:9050`, and nothing on port `9001`.
+- **Package upgrades:** if `apt upgrade` asks whether to keep your modified `/etc/anon/anonrc` or install the package maintainer's version, keep yours. If you're not sure what it did, compare against `apps/status/deploy/anonrc.client` with `diff`.
 
 Stopping the checker doesn't take the page down. nginx keeps serving the last page it wrote. The "Last updated" time on the page just stops moving.
 
@@ -39,7 +48,7 @@ Every line starts with a timestamp and a level (`INFO`, `WARN` or `ERROR`).
 - **`checked 11 sites: 9 up`**: the result of a normal round.
 - **`hosts list rejected (signature): ...`**, and the same with `(digest)`, `(signer)` or `(bounds)`, at `ERROR` level: **the list that arrived failed its cryptographic checks. This can mean someone tampered with it.** The checker refuses it and keeps using the last good list. One-off errors can be a broken signer; if they repeat, tell Anyone's team and include the log lines.
 - **`hosts list rejected (fetch): ...`** at `WARN` level: no signer could be reached. Usually temporary. **`(expired)`** and **`(parse)`** mean a list arrived but was out of date or malformed. These are also warnings, not tampering.
-- **`anon SOCKS port unreachable; skipping round`**: the Anyone client isn't running or isn't listening on port 9050. Check `systemctl status anon`.
+- **`anon SOCKS port unreachable; skipping round`**: the Anyone client isn't running or isn't listening on port 9050. Check `systemctl status anon`, then check `/etc/anon/anonrc` still has `SocksPort 127.0.0.1:9050` (see "The Anyone client's config" above).
 - **`list fetch and all probes failed; treating anon client as not bootstrapped`**: the client's port is open, but nothing gets through, which usually means anon is still connecting after a restart. If it lasts more than a few rounds, restart anon.
 - **`stored last_good_list is corrupt (...); deleted it`**: the saved copy of the last good list was damaged and has been thrown away. The checker fetches a new one on its next round, so this fixes itself. If it keeps happening, the database file may be damaged: see "Reset the database" below.
 - **`dropped malformed entries: [...]`**: the list contained some entries that aren't valid site addresses; they were skipped. Harmless.
@@ -96,7 +105,7 @@ systemctl restart anyone-status
 journalctl -u anyone-status -f
 ```
 
-`git pull` gets the new code, `bun install` brings dependencies up to date, and the restart loads the new code. Watch the log until you see `checked N sites` to confirm the new version works. If the update changed the service file (`apps/status/deploy/anyone-status.service`), also copy it again and reload systemd before the restart:
+`git pull` gets the new code, `bun install` brings dependencies up to date, and the restart loads the new code. Watch the log until you see `checked N sites` to confirm the new version works. If the update changed `apps/status/deploy/anonrc.client`, install it again as described in "The Anyone client's config". If the update changed the service file (`apps/status/deploy/anyone-status.service`), also copy it again and reload systemd before the restart:
 
 ```bash
 cp apps/status/deploy/anyone-status.service /etc/systemd/system/ && systemctl daemon-reload

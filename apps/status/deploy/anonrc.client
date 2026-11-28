@@ -1,0 +1,27 @@
+# Complete anon config for the anyone-status VPS: client only, plus one hidden service.
+# Install it OVER the package's stock file (keep a backup first):
+#   cp /etc/anon/anonrc /etc/anon/anonrc.bak
+#   install -m 0644 apps/status/deploy/anonrc.client /etc/anon/anonrc
+#   systemctl restart anon
+# This machine must never run a relay or an exit. Do not add ORPort or exit settings.
+
+# Accept the Anyone network terms. anon refuses to start without it.
+AgreeToTerms 1
+
+# Local SOCKS port the checker uses to reach .anyone sites. Bound to localhost only.
+SocksPort 127.0.0.1:9050
+# Only this machine may use the SOCKS port; refuse everyone else.
+SocksPolicy accept 127.0.0.1
+SocksPolicy reject *
+
+# Explicitly not a relay: no ORPort (nothing listens on 9001), and never an exit.
+ORPort 0
+ExitRelay 0
+
+# The status page's own hidden service. anon forwards port 80 to nginx on 127.0.0.1:8090.
+# The keys in this directory ARE the .anyone address: back them up.
+HiddenServiceDir /var/lib/anon/status/
+HiddenServicePort 80 127.0.0.1:8090
+
+# Normal-level log, so you can read why anon fails to connect or start.
+Log notice file /var/log/anon/notices.log
