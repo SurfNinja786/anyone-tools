@@ -148,7 +148,12 @@ async function removeStaleTemps(sys: Sys, dir: string): Promise<void> {
   }
 }
 
-function verifySignature(sums: Uint8Array, sig: Uint8Array, publicKeyHex: string): boolean {
+/**
+ * True when `sig` is the raw 64-byte Ed25519 signature of `sums` under `publicKeyHex`. The one
+ * check `update` trusts; sign-release.ts runs it on what it just signed.
+ */
+export function verifySignature(sums: Uint8Array, sig: Uint8Array, publicKeyHex: string): boolean {
+  if (sig.length !== SIGNATURE_BYTES || !/^[0-9a-f]{64}$/.test(publicKeyHex)) return false;
   try {
     return ed25519.verify(sig, sums, Buffer.from(publicKeyHex, "hex"));
   } catch {
