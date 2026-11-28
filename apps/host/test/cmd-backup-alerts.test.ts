@@ -48,7 +48,7 @@ describe("backup-keys", () => {
     const t = makeCtx({ sys: keysSys() });
     await backupCommand(t.ctx, parseArgs(["backup-keys", "/root/keys.tar"]));
     const out = t.out.join("\n");
-    expect(out).toContain(`tar -C ${PATHS.anonDataDir} -xf /root/keys.tar`);
+    expect(out).toContain(`tar -C ${PATHS.anonDataDir} -xf '/root/keys.tar'`);
     expect(out).toContain(`chown -R debian-anon:debian-anon ${PATHS.hsDir}`);
     expect(out).toContain(`find ${PATHS.hsDir} -type d -exec chmod 700 {} +`);
     expect(out).toContain(`find ${PATHS.hsDir} -type f -exec chmod 600 {} +`);
@@ -120,6 +120,119 @@ describe("backup-keys", () => {
     expect(await runCli(["backup-keys", "/root/k.tar"], t.ctx, { "backup-keys": backupCommand })).toBe(1);
     expect(t.err.at(-1)).toBe(`error: refusing to use ${PATHS.stateTmpDir}: it is a symbolic link`);
     expect(await sys.readdir("/tmp/evil")).toEqual([]);
+  });
+
+  test("refuses folders uninstall deletes: the state folder, its tmp/, and anon's data folder", async () => {
+    for (const where of [`${PATHS.stateDir}/k.tar`, `${PATHS.stateTmpDir}/k.tar`, `${PATHS.anonDataDir}/k.tar`]) {
+      const sys = keysSys().seedDir(PATHS.stateTmpDir, 0o700);
+      await expect(backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", where]))).rejects.toThrow(/not inside/);
+      expect(sys.calls).toEqual([]);
+    }
+  });
+
+  test("refuses a protected folder that is itself a symlink to elsewhere (compared after realpath)", async () => {
+    const sys = keysSys().seedDir("/data/www").seedLink(PATHS.webRoot, "/data/www");
+    await expect(backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", "/data/www/k.tar"]))).rejects.toThrow(
+      new RegExp(`not inside ${PATHS.webRoot}`),
+    );
+  });
+
+  test("without --force: copied to a sibling, then hard-linked into place (never overwrites); no rename", async () => {
+    const sys = keysSys();
+    const links: string[][] = [];
+    const renames: string[][] = [];
+    const link = sys.link.bind(sys);
+    const rename = sys.rename.bind(sys);
+    sys.link = async (a, b) => (links.push([a, b]), link(a, b));
+    sys.rename = async (a, b) => (renames.push([a, b]), rename(a, b));
+    expect(await backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", "/root/k.tar"]))).toBe(0);
+    expect(links.length).toBe(1);
+    expect(links[0]![0]).toMatch(/^\/root\/\.k\.tar\.[0-9a-f-]{36}\.tmp$/);
+    expect(links[0]![1]).toBe("/root/k.tar");
+    expect(renames.filter(([, to]) => to === "/root/k.tar")).toEqual([]);
+    expect(await sys.readdir("/root")).toEqual(["k.tar"]);
+  });
+
+  test("a file that appears between the check and the link is not overwritten", async () => {
+    const sys = keysSys();
+    const link = sys.link.bind(sys);
+    sys.link = async (a, b) => {
+      sys.seedFile(b, "planted");
+      return link(a, b);
+    };
+    await expect(backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", "/root/k.tar"]))).rejects.toThrow(/already exists/);
+    expect(sys.text("/root/k.tar")).toBe("planted");
+    expect(await sys.readdir("/root")).toEqual(["k.tar"]);
+    expect(await tmpLeft(sys)).toEqual([]);
+  });
+
+  test("a file system without hard links or chown (vfat): copied in place, with a warning about its mode", async () => {
+    const sys = keysSys().seedDir("/media/usb");
+    sys.link = async (_a, b) => {
+      throw Object.assign(new Error(`EPERM: ${b}`), { code: "EPERM", path: b });
+    };
+    const chown = sys.chown.bind(sys);
+    sys.chown = async (p, u, g) => {
+      if (p.startsWith("/media/usb/")) throw Object.assign(new Error(`EPERM: ${p}`), { code: "EPERM", path: p });
+      return chown(p, u, g);
+    };
+    const stat = sys.stat.bind(sys);
+    sys.stat = async (p) => {
+      const st = await stat(p);
+      return p === "/media/usb/k.tar" && st ? { ...st, mode: 0o755, uid: 1000 } : st;
+    };
+    const t = makeCtx({ sys });
+    expect(await backupCommand(t.ctx, parseArgs(["backup-keys", "/media/usb/k.tar"]))).toBe(0);
+    expect(sys.text("/media/usb/k.tar")).toBe("TAR");
+    expect(await sys.readdir("/media/usb")).toEqual(["k.tar"]);
+    expect(t.out.join("\n")).toContain("/media/usb/k.tar has mode 755 and owner uid 1000");
+  });
+
+  test("a destination folder other users can change, or a temporary one, is pointed out", async () => {
+    const sys = keysSys().seedDir("/tmp", 0o1777).seedDir("/home/bob");
+    Object.assign(sys.node("/home/bob")!, { uid: 1001 });
+    const t = makeCtx({ sys });
+    await backupCommand(t.ctx, parseArgs(["backup-keys", "/tmp/k.tar"]));
+    expect(t.out.join("\n")).toContain("this folder is shared or temporary; move the backup somewhere you control");
+    const t2 = makeCtx({ sys });
+    await backupCommand(t2.ctx, parseArgs(["backup-keys", "/home/bob/k.tar"]));
+    expect(t2.out.join("\n")).toContain("/home/bob is owned by uid 1001");
+    const t3 = makeCtx({ sys, sudoUid: 1001 });
+    await backupCommand(t3.ctx, parseArgs(["backup-keys", "/home/bob/k2.tar"]));
+    expect(t3.out.join("\n")).not.toContain("owned by uid");
+  });
+
+  test("stale keys-*.tar files in the temp folder are removed first; other files are kept", async () => {
+    const sys = keysSys()
+      .seedDir(PATHS.stateTmpDir, 0o700)
+      .seedFile(`${PATHS.stateTmpDir}/keys-old.tar`, "old key tar", 0o600)
+      .seedFile(`${PATHS.stateTmpDir}/other`, "x", 0o600);
+    await backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", "/root/k.tar"]));
+    expect(await tmpLeft(sys)).toEqual(["other"]);
+  });
+
+  test("the restore steps shell-quote the file name", async () => {
+    const t = makeCtx({ sys: keysSys() });
+    await backupCommand(t.ctx, parseArgs(["backup-keys", "/root/my 'keys'.tar"]));
+    expect(t.out.join("\n")).toContain(`tar -C ${PATHS.anonDataDir} -xf '/root/my '\\''keys'\\''.tar'`);
+  });
+
+  test("--force onto a folder is refused with a clear message", async () => {
+    const sys = keysSys().seedDir("/root/k.tar");
+    await expect(backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", "/root/k.tar", "--force"]))).rejects.toThrow(
+      /is a folder, not a file/,
+    );
+    expect(sys.calls).toEqual([]);
+  });
+
+  test("chown failing after the copy (without --force): nothing left behind", async () => {
+    const sys = keysSys();
+    sys.chown = async (p) => {
+      if (p.startsWith("/root/")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    };
+    await expect(backupCommand(makeCtx({ sys }).ctx, parseArgs(["backup-keys", "/root/k.tar"]))).rejects.toThrow(/EIO/);
+    expect(await sys.readdir("/root")).toEqual([]);
+    expect(await tmpLeft(sys)).toEqual([]);
   });
 
   test("usage and root", async () => {
