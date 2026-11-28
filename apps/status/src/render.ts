@@ -1,5 +1,6 @@
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DOMAIN_PATTERN } from "@anyone-tools/hosts-list";
 import type { SiteStats } from "./stats";
 
 export type CheckerState = "ok" | "stale-list" | "offline" | "no-list";
@@ -77,12 +78,18 @@ function banner(m: PageModel): string {
   }
 }
 
+/** Defense in depth: only names that pass the hosts-list domain check become links. */
+function siteName(domain: string): string {
+  const text = escapeHtml(domain);
+  return DOMAIN_PATTERN.test(domain) ? `<a href="http://${text}/">${text}</a>` : text;
+}
+
 function row(s: SiteView): string {
   const state = s.stats.up === null ? "unknown" : s.stats.up ? "up" : "down";
   const bars = s.stats.bars.map((v) => `<span class="bar ${barClass(v)}" title="${pct(v)}"></span>`).join("");
   return `<tr class="${s.removed ? "removed" : ""}">
   <td><span class="dot ${state}" aria-label="${state}"></span></td>
-  <td><a href="http://${escapeHtml(s.domain)}/">${escapeHtml(s.domain)}</a>${s.removed ? ' <small>(no longer listed)</small>' : ""}<br><small class="addr">${escapeHtml(s.address)}</small></td>
+  <td>${siteName(s.domain)}${s.removed ? ' <small>(no longer listed)</small>' : ""}<br><small class="addr">${escapeHtml(s.address)}</small></td>
   <td>${pct(s.stats.uptime24h)}</td>
   <td>${pct(s.stats.uptime7d)}</td>
   <td>${s.stats.ms === null ? "—" : `${s.stats.ms} ms`}</td>

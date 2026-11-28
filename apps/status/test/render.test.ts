@@ -57,6 +57,22 @@ describe("render", () => {
     expect(html).toContain("812 ms");
   });
 
+  test("a domain that fails DOMAIN_PATTERN renders as plain escaped text, not a link", () => {
+    const hostile = `x" onmouseover="alert(1)`;
+    const html = renderHtml({
+      ...model,
+      sites: [{ ...model.sites[0]!, domain: hostile }],
+    });
+    const tbody = html.slice(html.indexOf("<tbody>"), html.indexOf("</tbody>"));
+    expect(html).not.toContain(`onmouseover="`);
+    expect(tbody).not.toContain("<a");
+    expect(tbody).toContain(escapeHtml(hostile));
+  });
+
+  test("a valid domain still renders as a link", () => {
+    expect(renderHtml(model)).toContain(`<a href="http://good.anyone/">good.anyone</a>`);
+  });
+
   test("html shows offline banner", () => {
     const html = renderHtml({ ...model, checkerState: "offline", offlineSince: Date.UTC(2026, 10, 27, 10, 0) });
     expect(html).toContain("Checker offline since 2026-11-27 10:00 UTC");

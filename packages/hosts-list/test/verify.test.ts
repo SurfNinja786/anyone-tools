@@ -8,6 +8,7 @@ import { verifyHostsDocument } from "../src/verify";
 import { HostsListError } from "../src/errors";
 import { LIVE_SIGNERS } from "../src/signers";
 import { makeSignedDoc } from "./helpers/sign";
+import { DOMAIN_PATTERN } from "../src/index";
 
 const fixture = await Bun.file(new URL("./fixtures/hosts-2026-11-27.txt", import.meta.url)).text();
 const BEFORE_EXPIRY = new Date("2026-11-28T00:00:00Z");
@@ -59,6 +60,36 @@ describe("verifyHostsDocument", () => {
     const v = verifyHostsDocument(parseHostsDocument(text), { pinnedSigners: [signer], now: new Date("2026-11-27T12:00:00Z") });
     expect(v.entries).toEqual([{ domain: "good.anyone", address: VALID_ADDR }]);
     expect(v.dropped.map((d) => d.domain).sort()).toEqual(["bad.anyone", "wrongtld.com"]);
+  });
+
+  test("drops domains that do not match the strict DNS pattern", () => {
+    const long254 = `${"a".repeat(63)}.`.repeat(3) + `${"b".repeat(55)}.anyone`;
+    const long253 = `${"a".repeat(63)}.`.repeat(3) + `${"b".repeat(54)}.anyone`;
+    expect(long254.length).toBe(254);
+    expect(long253.length).toBe(253);
+    const bad = [
+      "evil.com/x?.anyone",
+      "evil.com#.anyone",
+      "user@evil.com#.anyone",
+      "UPPER.anyone",
+      "-bad.anyone",
+      long254,
+      "evil\u202Egood.anyone",
+    ];
+    const good = ["good.anyone", "dns-live-1.anyone.anyone", long253];
+    const { text, signer } = makeSignedDoc({
+      mappings: [...bad, ...good].map((d) => `${d} ${VALID_ADDR}`),
+      published: new Date("2026-11-27T00:00:00Z"),
+      validUntil: new Date("2026-11-28T00:00:00Z"),
+    });
+    const v = verifyHostsDocument(parseHostsDocument(text), { pinnedSigners: [signer], now: new Date("2026-11-27T12:00:00Z") });
+    expect(v.entries.map((e) => e.domain).sort()).toEqual([...good].sort());
+    expect(v.dropped.map((d) => d.domain).sort()).toEqual([...bad].sort());
+  });
+
+  test("DOMAIN_PATTERN is exported from the package index", () => {
+    expect(DOMAIN_PATTERN.test("good.anyone")).toBe(true);
+    expect(DOMAIN_PATTERN.test("evil.com#.anyone")).toBe(false);
   });
 
   test("helper-signed doc with an empty list verifies", () => {

@@ -3,6 +3,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import { isValidAddress, publicKeyFromAddress } from "./address";
 import { concat, utf8 } from "./bytes";
+import { DOMAIN_PATTERN } from "./domain";
 import { HostsListError } from "./errors";
 import type { HostEntry, HostsDocument } from "./parse";
 
@@ -55,7 +56,7 @@ export function verifyHostsDocument(
   const entries: HostEntry[] = [];
   const dropped: HostEntry[] = [];
   for (const e of doc.entries) {
-    (e.domain.endsWith(".anyone") && isValidAddress(e.address) ? entries : dropped).push(e);
+    (DOMAIN_PATTERN.test(e.domain) && isValidAddress(e.address) ? entries : dropped).push(e);
   }
   return { published: doc.published, validUntil: doc.validUntil, signer: doc.signer, entries, dropped };
 }

@@ -1,4 +1,5 @@
 export { addressFromPublicKey, isValidAddress, publicKeyFromAddress } from "./address";
+export { DOMAIN_PATTERN } from "./domain";
 export { HostsListError, TAMPER_CODES, type HostsListErrorCode } from "./errors";
 export { fetchVerifiedHostsList, type FetchDeps } from "./fetch";
 export { httpGet, socksDial, type Dial, type HttpGetOptions, type HttpResult } from "./http";
