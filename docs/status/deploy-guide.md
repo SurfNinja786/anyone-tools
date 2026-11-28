@@ -120,9 +120,11 @@ To restore on a new server (after step 4): stop anon (`systemctl stop anon`), un
 
 ```bash
 tar xzf anyone-status-hs-keys.tgz -C /var/lib/anon
-chown -R debian-anon:debian-anon /var/lib/anon/status && chmod 700 /var/lib/anon/status
+chown -R "$(stat -c %U:%G /var/lib/anon)" /var/lib/anon/status && chmod 700 /var/lib/anon/status
 systemctl start anon
 ```
+
+(The `chown` line copies the owner of anon's data folder, normally `debian-anon`, so it works even if your anon package uses a different user name.)
 
 ## 6. Configure nginx and TLS
 
