@@ -1,0 +1,10 @@
+{
+  "name": "@anyone-tools/host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anyone-tools/common": "workspace:*",
+    "@anyone-tools/hosts-list": "workspace:*"
+  }
+}

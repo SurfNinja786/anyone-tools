@@ -9,6 +9,14 @@
         "typescript": "5.9.3",
       },
     },
+    "apps/host": {
+      "name": "@anyone-tools/host",
+      "version": "0.1.0",
+      "dependencies": {
+        "@anyone-tools/common": "workspace:*",
+        "@anyone-tools/hosts-list": "workspace:*",
+      },
+    },
     "apps/status": {
       "name": "@anyone-tools/status",
       "version": "0.1.0",
@@ -33,6 +41,8 @@
   },
   "packages": {
     "@anyone-tools/common": ["@anyone-tools/common@workspace:packages/common"],
+
+    "@anyone-tools/host": ["@anyone-tools/host@workspace:apps/host"],
 
     "@anyone-tools/hosts-list": ["@anyone-tools/hosts-list@workspace:packages/hosts-list"],
 
