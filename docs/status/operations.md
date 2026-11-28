@@ -1,0 +1,103 @@
+# Running the status page day to day
+
+This guide covers everything after the deploy: starting and stopping the checker, reading its log, understanding what the page says, backing up its data and updating it. Run the commands on the VPS as root.
+
+## Start, stop and check the checker
+
+The checker is a systemd service called `anyone-status`. systemd starts it at boot and restarts it if it crashes.
+
+| What you want | Command |
+|---|---|
+| Is it running? | `systemctl status anyone-status` |
+| Stop it | `systemctl stop anyone-status` |
+| Start it | `systemctl start anyone-status` |
+| Restart it (after changing settings or updating) | `systemctl restart anyone-status` |
+| Watch the log live | `journalctl -u anyone-status -f` (Ctrl+C to stop watching) |
+| Log for the last hour | `journalctl -u anyone-status --since "1 hour ago"` |
+| Only warnings and errors | `journalctl -u anyone-status -p warning` |
+
+The checker depends on the Anyone client. If anything looks wrong, check it too: `systemctl status anon` and `journalctl -u anon`.
+
+Stopping the checker doesn't take the page down. nginx keeps serving the last page it wrote. The "Last updated" time on the page just stops moving.
+
+## What the page is telling you
+
+A normal page has no banner. Otherwise you see one of these:
+
+| State (in `status.json` as `checker_state`) | Banner on the page | What it means | What to do |
+|---|---|---|---|
+| `ok` | none | The checker fetched a fresh, verified hosts list and checked every site. | Nothing. |
+| `stale-list` | "Couldn't fetch a fresh hosts list. Using the last verified list." | The checker couldn't get a fresh list this round, so it checked the sites from the last list that passed verification and hasn't expired. The results are still real. | Usually nothing: Anyone's signers are briefly unreachable. If it lasts for hours, look in the log for `hosts list rejected`. |
+| `offline` | "Checker offline since ...". | The Anyone client on the server isn't working: its port is closed, or it is still connecting (every list fetch and every site failed). Nothing is recorded, so outages on the server don't count against the sites. | Check `systemctl status anon`. Restart it with `systemctl restart anon` if it is stuck. |
+| `no-list` | "No verified hosts list available yet." | The checker has no usable list at all: none was ever fetched, or the last one expired, or the new one was rejected. | Normal for a few minutes after the first start. If it stays, read the log for `hosts list rejected` to see why. |
+
+## Log lines to watch for
+
+Every line starts with a timestamp and a level (`INFO`, `WARN` or `ERROR`).
+
+- **`round finished in 12.3s`**: printed after every round. How long a round takes depends mostly on the down sites: each one can use up two full timeouts (2 minutes with the default `SITE_TIMEOUT_MS`), because it is retried once. If it gets close to 5 minutes (300s), the checker starts skipping its 5-minute slots; a few slow sites timing out is the usual cause. You can lower `SITE_TIMEOUT_MS` in `/etc/anyone-status.env`.
+- **`checked 11 sites: 9 up`**: the result of a normal round.
+- **`hosts list rejected (signature): ...`**, and the same with `(digest)`, `(signer)` or `(bounds)`, at `ERROR` level: **the list that arrived failed its cryptographic checks. This can mean someone tampered with it.** The checker refuses it and keeps using the last good list. One-off errors can be a broken signer; if they repeat, tell Anyone's team and include the log lines.
+- **`hosts list rejected (fetch): ...`** at `WARN` level: no signer could be reached. Usually temporary. **`(expired)`** and **`(parse)`** mean a list arrived but was out of date or malformed. These are also warnings, not tampering.
+- **`anon SOCKS port unreachable; skipping round`**: the Anyone client isn't running or isn't listening on port 9050. Check `systemctl status anon`.
+- **`list fetch and all probes failed; treating anon client as not bootstrapped`**: the client's port is open, but nothing gets through, which usually means anon is still connecting after a restart. If it lasts more than a few rounds, restart anon.
+- **`stored last_good_list is corrupt (...); deleted it`**: the saved copy of the last good list was damaged and has been thrown away. The checker fetches a new one on its next round, so this fixes itself. If it keeps happening, the database file may be damaged: see "Reset the database" below.
+- **`dropped malformed entries: [...]`**: the list contained some entries that aren't valid site addresses; they were skipped. Harmless.
+- **`round failed: ...`**: something unexpected went wrong in one round. The checker carries on with the next round. If it repeats every round, save the log lines and report it.
+
+## Exit codes: when the checker stops by itself
+
+`systemctl status anyone-status` shows `status=2` or `status=1` when the checker has stopped.
+
+**Exit code 2: configuration error.** The log says `anyone-status: invalid configuration: ...` and names the setting, for example `CONCURRENCY must be an integer between 1 and 8, got "20"`. systemd deliberately does **not** restart it, because restarting can't fix a bad setting. To fix it:
+
+1. Open `/etc/anyone-status.env` (for example with `nano /etc/anyone-status.env`).
+2. Correct or comment out (`#`) the line named in the error. Allowed ranges are written above each line.
+3. Run `systemctl restart anyone-status` and check `systemctl status anyone-status`.
+
+**Exit code 1: crash, or the database couldn't be opened.** systemd restarts it after 10 seconds. Read the log just before the exit:
+
+- `anyone-status: cannot open database at ...`: usually a permissions problem or a full disk. Check free space with `df -h /var/lib`. Check the folder belongs to the service: `ls -ld /var/lib/anyone-status` should show `anyone-status`. If the file itself is damaged, see "Reset the database" below.
+- `unhandledRejection: ...` or `uncaughtException: ...`: a bug. If it keeps restarting in a loop, save the log (`journalctl -u anyone-status --since "1 hour ago" > crash.log`) and report it.
+
+## Back up the database
+
+The database holds 7 days of results. It isn't precious (it rebuilds itself over a week), but a backup lets you move servers without losing the history. SQLite keeps it in up to three files, and they belong together: `status.db`, `status.db-wal` and `status.db-shm`. Copying only `status.db` while the checker runs can give you a broken or out-of-date copy, so stop it first:
+
+```bash
+systemctl stop anyone-status
+tar czf /root/anyone-status-db-$(date +%F).tgz -C /var/lib/anyone-status .
+systemctl start anyone-status
+```
+
+To restore, stop the checker, unpack the backup into `/var/lib/anyone-status`, run `chown -R anyone-status:anyone-status /var/lib/anyone-status`, and start it again.
+
+The more important backup is the hidden-service keys (step 5 of `deploy-guide.md`). That one can't be rebuilt.
+
+## Reset the database
+
+Do this if the database is damaged, or if you want to start the history over. It deletes all recorded results.
+
+```bash
+systemctl stop anyone-status
+rm -f /var/lib/anyone-status/status.db /var/lib/anyone-status/status.db-wal /var/lib/anyone-status/status.db-shm
+systemctl start anyone-status
+```
+
+Delete all three files together. A leftover `-wal` file from the old database could be applied to the new one. The checker creates a fresh database on start. The page shows `no-list` until the first verified list arrives, usually on the first round.
+
+## Update to a new version
+
+```bash
+cd /opt/anyone-tools
+git pull
+bun install --production
+systemctl restart anyone-status
+journalctl -u anyone-status -f
+```
+
+`git pull` gets the new code, `bun install` brings dependencies up to date, and the restart loads the new code. Watch the log until you see `checked N sites` to confirm the new version works. If the update changed the service file (`apps/status/deploy/anyone-status.service`), also copy it again and reload systemd before the restart:
+
+```bash
+cp apps/status/deploy/anyone-status.service /etc/systemd/system/ && systemctl daemon-reload
+```
