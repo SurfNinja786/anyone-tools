@@ -1,11 +1,13 @@
 import { sanitizeLogLine } from "@anyone-tools/common";
+import { ed25519 } from "@noble/curves/ed25519";
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { sha256Hex } from "./hash";
 import { NetError, type Net } from "./net";
 import { PATHS } from "./paths";
-import { run, type Sys } from "./sys";
+import { isNotFound, run, type Sys } from "./sys";
 import { TIMEOUTS } from "./system/timeouts";
-import { REPO, REPO_PLACEHOLDER, VERSION } from "./version";
+import { RELEASE_PUBLIC_KEY, RELEASE_PUBLIC_KEY_PLACEHOLDER, REPO, REPO_PLACEHOLDER, VERSION } from "./version";
 
 export class UpdateError extends Error {
   constructor(message: string) {
@@ -59,21 +61,34 @@ export function isNewer(tag: string, current: string): boolean {
 
 export interface ReleaseInfo {
   tag: string;
-  /** asset name → download URL, only for URLs under this repo's release downloads. */
+  /** asset name → download URL, only for URLs under this repo's downloads for this tag. */
   assets: Map<string, string>;
+}
+
+/** An asset URL we accept: https://github.com/<repo>/releases/download/<tag>/…, nothing else. */
+function releaseAssetUrl(raw: string, repo: string, tag: string): boolean {
+  if (raw.includes("..") || /%2e/i.test(raw)) return false; // no dot segments, plain or encoded
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.origin !== "https://github.com" || u.username || u.password) return false;
+  return u.pathname.toLowerCase().startsWith(`/${repo}/releases/download/${tag}/`.toLowerCase());
 }
 
 export function parseRelease(json: unknown, repo: string): ReleaseInfo {
   const o = json as { tag_name?: unknown; assets?: unknown };
   if (typeof o?.tag_name !== "string" || !Array.isArray(o.assets)) throw new UpdateError("GitHub's release answer has an unexpected shape");
-  const prefix = `https://github.com/${repo}/releases/download/`;
+  const tag = o.tag_name;
   const assets = new Map<string, string>();
   for (const a of o.assets as { name?: unknown; browser_download_url?: unknown }[]) {
-    if (typeof a?.name === "string" && typeof a.browser_download_url === "string" && a.browser_download_url.startsWith(prefix)) {
+    if (typeof a?.name === "string" && typeof a.browser_download_url === "string" && releaseAssetUrl(a.browser_download_url, repo, tag)) {
       assets.set(a.name, a.browser_download_url);
     }
   }
-  return { tag: o.tag_name, assets };
+  return { tag, assets };
 }
 
 export interface UpdateDeps {
@@ -83,14 +98,24 @@ export interface UpdateDeps {
   out: (line: string) => void;
   arch: Arch;
   repo?: string;
+  /** Hex Ed25519 key that must have signed SHA256SUMS. Default RELEASE_PUBLIC_KEY. */
+  publicKey?: string;
   current?: string;
   binaryPath?: string;
 }
 
 const decode = (b: Uint8Array) => new TextDecoder().decode(b);
-/** One deadline per download, every redirect hop and the body included. */
+/** Small files (the release JSON, SHA256SUMS, its signature): one deadline each. */
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
-const MAX_BINARY_BYTES = 200 * 1024 * 1024;
+/** The binary is streamed to disk; a slow VPS link gets 15 minutes. */
+export const DOWNLOAD_BINARY_TIMEOUT_MS = 15 * 60_000;
+export const MAX_BINARY_BYTES = 200 * 1024 * 1024;
+/** Temp binaries older than this are left over from an interrupted update and are removed. */
+export const STALE_TEMP_MS = 10 * 60_000;
+const TEMP_NAME = /^\.anyone-host\.(\d{1,16})\.[0-9a-f-]{36}\.new$/;
+/** SHA256SUMS.sig is the raw 64-byte Ed25519 signature over the exact bytes of SHA256SUMS. */
+export const SIGNATURE_ASSET = "SHA256SUMS.sig";
+const SIGNATURE_BYTES = 64;
 
 /** HTTPS only, on every redirect hop (Net.httpsGet). Network failures are NetError. */
 async function download(net: Net, url: string, maxBytes: number): Promise<Uint8Array> {
@@ -99,17 +124,51 @@ async function download(net: Net, url: string, maxBytes: number): Promise<Uint8A
   return r.body;
 }
 
+/** Removes `.anyone-host.<ms>.<uuid>.new` files in `dir` older than STALE_TEMP_MS. */
+async function removeStaleTemps(sys: Sys, dir: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await sys.readdir(dir);
+  } catch (e) {
+    if (isNotFound(e)) return;
+    throw e;
+  }
+  const now = sys.now();
+  for (const name of names) {
+    const m = TEMP_NAME.exec(name);
+    if (m && now - Number(m[1]) >= STALE_TEMP_MS) await sys.rm(posix.join(dir, name));
+  }
+}
+
+function verifySignature(sums: Uint8Array, sig: Uint8Array, publicKeyHex: string): boolean {
+  try {
+    return ed25519.verify(sig, sums, Buffer.from(publicKeyHex, "hex"));
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Checks GitHub Releases for a newer version; downloads this arch's binary and SHA256SUMS,
- * verifies the hash, asks, test-runs the new binary, then renames it over the old one.
+ * Checks GitHub Releases for a newer version. Downloads SHA256SUMS and SHA256SUMS.sig, verifies
+ * the signature against RELEASE_PUBLIC_KEY before trusting any hash, then streams this arch's
+ * binary into a new temp file beside the old one while hashing it. On a match it asks, test-runs
+ * the new binary, renames it over the old one and fsyncs the folder. Any failure removes the temp
+ * file and leaves the old binary alone.
  */
 export async function runUpdate(deps: UpdateDeps): Promise<"updated" | "current" | "cancelled"> {
   const repo = deps.repo ?? REPO;
+  const publicKey = deps.publicKey ?? RELEASE_PUBLIC_KEY;
   const current = deps.current ?? VERSION;
   const binaryPath = deps.binaryPath ?? PATHS.binary;
+  const dir = posix.dirname(binaryPath);
   if (repo === REPO_PLACEHOLDER) {
     throw new UpdateError("this build does not know its release repository yet (REPO is unset), so it cannot update itself");
   }
+  if (publicKey === RELEASE_PUBLIC_KEY_PLACEHOLDER || !/^[0-9a-f]{64}$/.test(publicKey)) {
+    throw new UpdateError("this build has no release signing key (RELEASE_PUBLIC_KEY is unset), so it cannot verify an update");
+  }
+  await removeStaleTemps(deps.sys, dir);
+
   const api = `https://api.github.com/repos/${repo}/releases/latest`;
   let json: unknown;
   try {
@@ -119,41 +178,65 @@ export async function runUpdate(deps: UpdateDeps): Promise<"updated" | "current"
     throw new UpdateError(`could not read the latest release from GitHub: ${sanitizeLogLine(e.message)}`);
   }
   const rel = parseRelease(json, repo);
+  const tagVersion = parseVersionTag(rel.tag);
+  if (!tagVersion || !parseVersionTag(current)) {
+    throw new UpdateError(`cannot compare versions (${sanitizeLogLine(rel.tag.slice(0, 100))} vs ${sanitizeLogLine(current.slice(0, 100))})`);
+  }
   if (!isNewer(rel.tag, current)) {
     deps.out(`anyone-host ${current} is the latest version.`);
     return "current";
   }
   const name = assetName(deps.arch);
-  const binUrl = rel.assets.get(name);
-  const sumsUrl = rel.assets.get("SHA256SUMS");
-  if (!binUrl || !sumsUrl) throw new UpdateError(`release ${rel.tag} has no ${binUrl ? "SHA256SUMS" : name}`);
-  const expected = parseSha256Sums(decode(await download(deps.net, sumsUrl, 65_536))).get(name);
+  for (const needed of [name, "SHA256SUMS", SIGNATURE_ASSET]) {
+    if (!rel.assets.has(needed)) throw new UpdateError(`release ${rel.tag} has no ${needed}`);
+  }
+  const sums = await download(deps.net, rel.assets.get("SHA256SUMS")!, 65_536);
+  const sig = await download(deps.net, rel.assets.get(SIGNATURE_ASSET)!, 1024);
+  if (sig.length !== SIGNATURE_BYTES) {
+    throw new UpdateError(`${SIGNATURE_ASSET} of ${rel.tag} is ${sig.length} bytes; it must be the raw 64 bytes of an Ed25519 signature`);
+  }
+  if (!verifySignature(sums, sig, publicKey)) {
+    throw new UpdateError(`the signature on SHA256SUMS of ${rel.tag} does not verify with this build's release key. Nothing was changed.`);
+  }
+  const expected = parseSha256Sums(decode(sums)).get(name);
   if (!expected) throw new UpdateError(`SHA256SUMS of ${rel.tag} has no checksum for ${name}`);
-  const bin = await download(deps.net, binUrl, MAX_BINARY_BYTES);
-  const actual = sha256Hex(bin);
-  if (actual !== expected) {
-    throw new UpdateError(`checksum mismatch for ${name}: expected ${expected}, got ${actual}. Nothing was changed.`);
-  }
-  deps.out(`Downloaded ${name} ${rel.tag} (${bin.length} bytes). Its SHA-256 matches SHA256SUMS.`);
-  if (!(await deps.confirm(`Replace ${binaryPath} (${current}) with ${rel.tag}?`))) {
-    deps.out("Update cancelled. Nothing was changed.");
-    return "cancelled";
-  }
-  const want = `anyone-host ${parseVersionTag(rel.tag)!.join(".")}`;
-  const tmp = posix.join(posix.dirname(binaryPath), `.anyone-host.${crypto.randomUUID()}.new`);
+
+  const want = `anyone-host ${tagVersion.join(".")}`;
+  const tmp = posix.join(dir, `.anyone-host.${deps.sys.now()}.${crypto.randomUUID()}.new`);
+  // Exclusive and no-follow: a file or symlink planted at the temp name is refused, never written through.
+  const file = await deps.sys.createFile(tmp, 0o755);
   try {
-    // Exclusive: a file or symlink planted at the temp name is refused, never written through.
-    await deps.sys.writeFile(tmp, bin, 0o755, { exclusive: true }); // fsynced
+    const hash = createHash("sha256");
+    const r = await deps.net.httpsDownload(
+      rel.assets.get(name)!,
+      async (chunk) => {
+        hash.update(chunk);
+        await file.write(chunk);
+      },
+      { maxBytes: MAX_BINARY_BYTES, timeoutMs: DOWNLOAD_BINARY_TIMEOUT_MS },
+    );
+    if (r.status !== 200) throw new UpdateError(`download failed: HTTP ${r.status} for ${name}`);
+    const actual = hash.digest("hex");
+    if (actual !== expected) {
+      throw new UpdateError(`checksum mismatch for ${name}: expected ${expected}, got ${actual}. Nothing was changed.`);
+    }
+    await file.close(); // fsynced
+    deps.out(`Downloaded ${name} ${rel.tag} (${r.bytes} bytes). Its signed SHA-256 matches.`);
+    if (!(await deps.confirm(`Replace ${binaryPath} (${current}) with ${rel.tag}?`))) {
+      await file.abort();
+      deps.out("Update cancelled. Nothing was changed.");
+      return "cancelled";
+    }
     const reported = (await run(deps.sys, tmp, ["--version"], { timeoutMs: TIMEOUTS.newBinaryVersion })).trim(); // a timeout throws
     if (reported !== want) {
       throw new UpdateError(`the new binary reports "${sanitizeLogLine(reported.slice(0, 200))}", expected "${want}". Nothing was changed.`);
     }
     await deps.sys.rename(tmp, binaryPath);
-    await deps.sys.fsyncDir(posix.dirname(binaryPath));
   } catch (e) {
-    await deps.sys.rm(tmp).catch(() => {});
+    await file.abort();
     throw e;
   }
+  await deps.sys.fsyncDir(dir);
   deps.out(`Updated to ${rel.tag}.`);
   return "updated";
 }

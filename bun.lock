@@ -15,6 +15,7 @@
       "dependencies": {
         "@anyone-tools/common": "workspace:*",
         "@anyone-tools/hosts-list": "workspace:*",
+        "@noble/curves": "1.9.7",
       },
     },
     "apps/status": {
