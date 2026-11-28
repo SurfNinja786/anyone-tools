@@ -256,4 +256,30 @@ describe("runRound", () => {
     expect(line).toBeDefined();
     expect(line!.includes("\x1b")).toBe(false);
   });
+
+  test("no-list after a plain fetch failure keeps offline_since (client not proven)", async () => {
+    const d = deps({ socksReachable: async () => false });
+    await runRound(d);
+    d.socksReachable = async () => true;
+    d.fetchList = async () => {
+      throw new HostsListError("fetch", "all unreachable");
+    };
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("no-list");
+    expect(m.offlineSince).toBe(T0);
+  });
+
+  test("no-list after a signature failure clears offline_since (a document arrived)", async () => {
+    const d = deps({ socksReachable: async () => false });
+    await runRound(d);
+    d.socksReachable = async () => true;
+    d.fetchList = async () => {
+      throw new HostsListError("signature", "bad sig");
+    };
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("no-list");
+    expect(m.offlineSince).toBeNull();
+  });
 });

@@ -133,7 +133,8 @@ async function round(d: RoundDeps, now: number): Promise<PageModel> {
     d.log(tamper ? "error" : "warn", `hosts list rejected (${err.code}): ${err.message}`);
     const last = loadLastGood(d.db, corruptLogger(d.log));
     if (!last || last.validUntil <= now) {
-      d.db.deleteMeta(META_OFFLINE);
+      // Any code but "fetch" means a document arrived, which proves the anon client works.
+      if (err.code !== "fetch") d.db.deleteMeta(META_OFFLINE);
       return publish(d, "no-list");
     }
     entries = last.entries;
