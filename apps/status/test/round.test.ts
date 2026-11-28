@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { HostsListError, type VerifiedHostsList } from "@anyone-tools/hosts-list";
+import { HostsListError, type FetchedHostsList } from "@anyone-tools/hosts-list";
 import { StatusDb } from "../src/db";
 import { runRound, type RoundDeps } from "../src/round";
 
 const T0 = Date.UTC(2026, 10, 27, 12, 0, 0);
-const list: VerifiedHostsList = {
+const list: FetchedHostsList = {
   published: new Date(T0 - 60_000),
   validUntil: new Date(T0 + 86_400_000),
   signer: "s.anyone",
@@ -13,6 +13,7 @@ const list: VerifiedHostsList = {
     { domain: "down.anyone", address: "down-addr" },
   ],
   dropped: [],
+  rejected: [],
 };
 
 function deps(over: Partial<RoundDeps> = {}): RoundDeps & { files: Record<string, string>; logs: string[] } {
@@ -220,6 +221,22 @@ describe("runRound", () => {
     expect(m.checkerState).toBe("no-list");
     expect(d.logs.some((l) => l.startsWith("error:") && l.includes("signature"))).toBe(true);
     expect(d.db.checksSince(0).length).toBe(0);
+  });
+
+  test("a successful fetch still logs signers that served a rejected document", async () => {
+    const d = deps({
+      fetchList: async () => ({
+        ...list,
+        rejected: [
+          { signer: "bad.anyone", code: "signature", message: "Ed25519 signature invalid" },
+          { signer: "old.anyone", code: "expired", message: "list expired at x" },
+        ],
+      }),
+    });
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("ok");
+    expect(d.logs).toContain("error: hosts list rejected (signature): bad.anyone: Ed25519 signature invalid");
+    expect(d.logs).toContain("warn: hosts list rejected (expired): old.anyone: list expired at x");
   });
 
   test("expired last-good list is not used", async () => {

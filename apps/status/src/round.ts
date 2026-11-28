@@ -1,4 +1,4 @@
-import { HostsListError, TAMPER_CODES, type HostEntry, type VerifiedHostsList } from "@anyone-tools/hosts-list";
+import { HostsListError, TAMPER_CODES, type FetchedHostsList, type HostEntry } from "@anyone-tools/hosts-list";
 import { checkSites, type Probe } from "./checker";
 import type { CheckRow, StatusDb } from "./db";
 import { renderHtml, renderJson, type CheckerState, type PageModel } from "./render";
@@ -9,7 +9,7 @@ export type LogLevel = "info" | "warn" | "error";
 export interface RoundDeps {
   db: StatusDb;
   socksReachable: () => Promise<boolean>;
-  fetchList: () => Promise<VerifiedHostsList>;
+  fetchList: () => Promise<FetchedHostsList>;
   probe: Probe;
   now: () => number;
   concurrency: number;
@@ -117,6 +117,10 @@ async function round(d: RoundDeps, now: number): Promise<PageModel> {
   let clientProven = true;
   try {
     const list = await d.fetchList();
+    // A later signer succeeded, but an earlier one served a bad document: still report it.
+    for (const r of list.rejected) {
+      d.log(TAMPER_CODES.includes(r.code) ? "error" : "warn", `hosts list rejected (${r.code}): ${r.signer}: ${r.message}`);
+    }
     const stored: StoredList = {
       published: list.published.getTime(),
       validUntil: list.validUntil.getTime(),

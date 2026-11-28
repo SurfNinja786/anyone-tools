@@ -90,6 +90,34 @@ describe("fetchVerifiedHostsList", () => {
     });
   });
 
+  test("tampered then good: succeeds and reports the tampered signer in rejected", async () => {
+    const bad = makeSignedDoc({
+      mappings: ["good.anyone c2ufao3nkeqk7mgdsferzbgtgpwsc36gzznyypqt46gyqz7bmd2aztqd.anyone"],
+      published: new Date("2026-11-27T00:00:00Z"),
+      validUntil: new Date("2026-11-28T00:00:00Z"),
+      seed: new Uint8Array(32).fill(3),
+    });
+    const bodies: Record<string, string> = {
+      [bad.signer]: bad.text.replace("good.anyone", "evil.anyone"),
+      [doc.signer]: doc.text,
+    };
+    const v = await fetchVerifiedHostsList(
+      { get: async (host) => ({ status: 200, body: bodies[host]!, ms: 1 }), now },
+      [bad.signer, doc.signer],
+    );
+    expect(v.signer).toBe(doc.signer);
+    expect(v.rejected).toEqual([{ signer: bad.signer, code: "digest", message: "mapping block digest mismatch" }]);
+  });
+
+  test("unreachable signers are not reported as rejected", async () => {
+    const get = async (host: string) => {
+      if (host !== doc.signer) throw new Error("unreachable");
+      return { status: 200, body: doc.text, ms: 5 };
+    };
+    const v = await fetchVerifiedHostsList({ get, now }, SIGNERS);
+    expect(v.rejected).toEqual([]);
+  });
+
   test("non-Error throws are stringified", async () => {
     const get = async () => {
       throw "socks said no";
