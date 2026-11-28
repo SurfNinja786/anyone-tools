@@ -1,4 +1,5 @@
 import { PATHS } from "../paths";
+import { ensureStateDir } from "../state";
 import { ExecError, readTextIfExists, run, type Sys, writeFileAtomic } from "../sys";
 import { TIMEOUTS } from "./timeouts";
 
@@ -6,7 +7,7 @@ export const BLOCK_BEGIN = "# BEGIN anyone-host";
 export const BLOCK_END = "# END anyone-host";
 
 /** The same arguments anon@default.service's ExecStartPre uses. */
-export const VERIFY_ARGS = ["--defaults-anonrc", PATHS.anonDefaults, "-f", PATHS.anonrc, "--verify-config"];
+export const VERIFY_ARGS = ["--defaults-anonrc", PATHS.anonDefaults, "-f", PATHS.anonrc, "--RunAsDaemon", "0", "--verify-config"];
 
 export class AnonrcError extends Error {
   constructor(message: string) {
@@ -151,6 +152,24 @@ function refuseUnsafe(text: string): void {
   }
 }
 
+/**
+ * anon reads options after "# END anyone-host" as part of the last HiddenServiceDir before them,
+ * which is ours: HiddenService* lines there (other than a new HiddenServiceDir) configured our site.
+ */
+function linesAfterBlockWarning(text: string): string[] {
+  const lines = text.split("\n");
+  const span = findBlock(lines);
+  if (!span) return [];
+  const first = lines.slice(span.end + 1).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
+  if (!first) return [];
+  const key = (first.split(/\s+/)[0] ?? "").toLowerCase().replace(/^[+/]/, "");
+  if (!key.startsWith("hiddenservice") || key === "hiddenservicedir") return [];
+  return [
+    `"${first}" came right after the anyone-host block in ${PATHS.anonrc}, so anon applied it to the anyone-host hidden service. ` +
+      `The block is now at the end of the file; check that this line still belongs to the HiddenServiceDir above it.`,
+  ];
+}
+
 async function otherInstancesWarning(sys: Sys): Promise<string[]> {
   if ((await sys.stat(PATHS.anonInstancesDir))?.type !== "dir") return [];
   if ((await sys.readdir(PATHS.anonInstancesDir)).length === 0) return [];
@@ -165,14 +184,25 @@ export async function applyAnonrc(sys: Sys, port: number): Promise<AnonrcChange>
   const previous = await readTextIfExists(sys, PATHS.anonrc);
   const current = previous ?? "";
   refuseUnsafe(current);
-  const warnings = await otherInstancesWarning(sys);
+  const warnings = [...(await otherInstancesWarning(sys)), ...linesAfterBlockWarning(current)];
   const next = mergeAnonrc(current, port);
   if (next === current) return { changed: false, previous, warnings };
-  if (previous !== null && !(await sys.exists(PATHS.anonrcBackup))) {
-    await sys.writeFile(PATHS.anonrcBackup, previous, 0o644);
+  if (previous !== null) {
+    // A config anon already rejects is the owner's to fix; ours would only be blamed for it.
+    try {
+      await verify(sys);
+    } catch (e) {
+      if (!(e instanceof ExecError)) throw e;
+      const what = e.timedOut ? "anon could not check your existing anonrc" : "your existing anonrc already has an error";
+      throw new AnonrcError(`${what}: ${e.message}; fix it first. Nothing was changed.`);
+    }
+    if (!(await sys.exists(PATHS.anonrcBackup))) {
+      await ensureStateDir(sys);
+      await writeFileAtomic(sys, PATHS.anonrcBackup, previous, 0o600); // atomic: never half-written
+    }
   }
   await sys.mkdir("/etc/anon", 0o755);
-  await writeFileAtomic(sys, PATHS.anonrc, next, 0o644);
+  await writeAnonrc(sys, next);
   try {
     await verify(sys);
   } catch (e) {
@@ -184,17 +214,38 @@ export async function applyAnonrc(sys: Sys, port: number): Promise<AnonrcChange>
   return { changed: true, previous, warnings };
 }
 
+/**
+ * Replaces anonrc atomically, keeping the existing file's mode, owner and group (the package may
+ * make it group-readable for debian-anon only). A new file is 0644 root:root.
+ */
+async function writeAnonrc(sys: Sys, text: string): Promise<void> {
+  const st = await sys.stat(PATHS.anonrc);
+  if (st?.type === "file") await writeFileAtomic(sys, PATHS.anonrc, text, st.mode, { owner: { uid: st.uid, gid: st.gid } });
+  else await writeFileAtomic(sys, PATHS.anonrc, text, 0o644);
+}
+
 /** Puts back exactly what was there before (null: remove the file). */
 export async function restoreAnonrc(sys: Sys, previous: string | null): Promise<void> {
   if (previous === null) await sys.rm(PATHS.anonrc);
-  else await writeFileAtomic(sys, PATHS.anonrc, previous, 0o644);
+  else await writeAnonrc(sys, previous);
 }
 
-/** Removes our block (uninstall). Returns false when there was nothing to remove. */
+/**
+ * Removes our block (uninstall). Returns false when there was nothing to remove. Throws
+ * AnonrcError when anon rejects what is left; the caller must then not restart anon.
+ */
 export async function unapplyAnonrc(sys: Sys): Promise<boolean> {
   const text = await readTextIfExists(sys, PATHS.anonrc);
   if (text === null || !hasBlock(text)) return false;
-  await writeFileAtomic(sys, PATHS.anonrc, removeBlock(text), 0o644);
-  await verify(sys);
+  await writeAnonrc(sys, removeBlock(text));
+  if (!(await sys.exists(PATHS.anonBin))) return true; // anon is gone: nothing to check with
+  try {
+    await verify(sys);
+  } catch (e) {
+    if (!(e instanceof ExecError)) throw e;
+    throw new AnonrcError(
+      `your block was removed, but anon reports another problem in anonrc: ${e.message}; anon was not restarted`,
+    );
+  }
   return true;
 }

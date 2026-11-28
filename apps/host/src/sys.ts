@@ -176,14 +176,21 @@ export async function readTextIfExists(sys: Sys, path: string): Promise<string |
 }
 
 /**
- * Writes a new temp file beside `path` (exclusive, no-follow, fsynced) with `mode`, renames it
- * over `path`, then fsyncs the directory so the rename is durable.
+ * Writes a new temp file beside `path` (exclusive, no-follow, fsynced) with `mode`, chowns it to
+ * `owner` if given, renames it over `path`, then fsyncs the directory so the rename is durable.
  */
-export async function writeFileAtomic(sys: Sys, path: string, data: string | Uint8Array, mode: number): Promise<void> {
+export async function writeFileAtomic(
+  sys: Sys,
+  path: string,
+  data: string | Uint8Array,
+  mode: number,
+  opts: { owner?: { uid: number; gid: number } } = {},
+): Promise<void> {
   const dir = posix.dirname(path);
   const tmp = posix.join(dir, `.${posix.basename(path)}.${crypto.randomUUID()}.tmp`);
   try {
     await sys.writeFile(tmp, data, mode, { exclusive: true });
+    if (opts.owner) await sys.chown(tmp, opts.owner.uid, opts.owner.gid);
     await sys.rename(tmp, path);
   } catch (e) {
     await sys.rm(tmp).catch(() => {}); // keep the original error

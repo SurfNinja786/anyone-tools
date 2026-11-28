@@ -82,6 +82,19 @@ describe("sys helpers", () => {
     expect(sys.syncedDirs).toEqual(["/etc/x"]);
   });
 
+  test("writeFileAtomic with an owner chowns the temp file before the rename", async () => {
+    const sys = new FakeSys().seedFile("/etc/x/conf", "old", 0o640);
+    const seen: string[] = [];
+    const chown = sys.chown.bind(sys);
+    sys.chown = async (path, uid, gid) => {
+      seen.push(`${path.startsWith("/etc/x/.conf.") ? "tmp" : path} ${uid}:${gid} ${await sys.exists("/etc/x/conf") ? sys.text("/etc/x/conf") : ""}`);
+      return chown(path, uid, gid);
+    };
+    await writeFileAtomic(sys, "/etc/x/conf", "new", 0o640, { owner: { uid: 0, gid: 108 } });
+    expect(seen).toEqual(["tmp 0:108 old"]); // before the rename: the old file was still in place
+    expect(await sys.stat("/etc/x/conf")).toMatchObject({ mode: 0o640, uid: 0, gid: 108 });
+  });
+
   test("writeFileAtomic removes its temp file when the rename fails", async () => {
     const sys = new FakeSys().seedDir("/etc/x/conf/inner"); // target is a non-empty dir: rename fails
     sys.seedFile("/etc/x/conf/inner/f", "");

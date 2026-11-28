@@ -7,7 +7,8 @@ export const PATHS = {
   osRelease: "/etc/os-release",
   anonBin: "/usr/bin/anon",
   anonrc: "/etc/anon/anonrc",
-  anonrcBackup: "/etc/anon/anonrc.anyone-host.bak",
+  /** The owner's anonrc before setup first changed it. Root-only (state folder is 0700), 0600. */
+  anonrcBackup: "/etc/anyone-host/anonrc.bak",
   anonDefaults: "/usr/share/anon/anon-service-defaults-anonrc",
   /** Extra anon@<name> instances (anon-generator); anyone-host does not check their configs. */
   anonInstancesDir: "/etc/anon/instances",

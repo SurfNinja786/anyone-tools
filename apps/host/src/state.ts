@@ -152,6 +152,16 @@ export async function loadState(sys: Sys, path: string = PATHS.stateFile): Promi
 }
 
 /**
+ * Makes `dir` (the state folder) exist at exactly 0700, owned by root:root when we are root. A
+ * symlink in its place is refused (chmod gives ELOOP).
+ */
+export async function ensureStateDir(sys: Sys, dir: string = PATHS.stateDir, opts: { asRoot?: boolean } = {}): Promise<void> {
+  await sys.mkdir(dir, 0o700);
+  await sys.chmod(dir, 0o700);
+  if (opts.asRoot ?? process.getuid?.() === 0) await sys.chown(dir, 0, 0);
+}
+
+/**
  * Writes atomically with mode 0600 in a 0700 directory (owned by root:root when we are root).
  * Unknown keys that loadState kept are written back; known keys always win.
  */
@@ -163,10 +173,7 @@ export async function saveState(
 ): Promise<void> {
   const valid = validateState(state);
   const unknown = (state as WithUnknown)[UNKNOWN_KEYS] ?? {};
-  const dir = path.slice(0, path.lastIndexOf("/"));
-  await sys.mkdir(dir, 0o700);
-  await sys.chmod(dir, 0o700);
-  if (opts.asRoot ?? process.getuid?.() === 0) await sys.chown(dir, 0, 0);
+  await ensureStateDir(sys, path.slice(0, path.lastIndexOf("/")), opts);
   await writeFileAtomic(sys, path, `${JSON.stringify({ ...unknown, ...valid }, null, 2)}\n`, 0o600);
 }
 

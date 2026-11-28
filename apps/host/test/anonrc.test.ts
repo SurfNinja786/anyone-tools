@@ -117,13 +117,24 @@ describe("findNonAnonymousSettings and findIncludes", () => {
   });
 });
 
-function sysWith(anonrc: string | null, verify: { code: number; stderr?: string } = { code: 0 }) {
-  const sys = new FakeSys().onExec((cmd, args) =>
-    cmd === PATHS.anonBin && args.includes("--verify-config") ? { code: verify.code, stdout: "", stderr: verify.stderr ?? "" } : undefined,
-  );
+type Verify = { code: number; stdout?: string; stderr?: string; timedOut?: boolean };
+
+/**
+ * anon is installed. `verify` answers --verify-config while anonrc holds our block (the new
+ * config); `existing` answers it otherwise (the owner's config before or after our change).
+ */
+function sysWith(anonrc: string | null, verify: Verify = { code: 0 }, existing: Verify = { code: 0 }) {
+  const sys = new FakeSys().seedFile(PATHS.anonBin, "", 0o755);
+  sys.onExec((cmd, args) => {
+    if (cmd !== PATHS.anonBin || !args.includes("--verify-config")) return undefined;
+    const text = sys.node(PATHS.anonrc)?.kind === "file" ? sys.text(PATHS.anonrc) : "";
+    const r = hasBlock(text) ? verify : existing;
+    return { code: r.code, stdout: r.stdout ?? "", stderr: r.stderr ?? "", timedOut: r.timedOut };
+  });
   if (anonrc !== null) sys.seedFile(PATHS.anonrc, anonrc);
   return sys;
 }
+const VERIFY = [PATHS.anonBin, ...VERIFY_ARGS].join(" ");
 
 describe("applyAnonrc", () => {
   test("backs up the original once, writes the block, runs verify-config with the unit's arguments", async () => {
@@ -132,8 +143,48 @@ describe("applyAnonrc", () => {
     expect(r).toEqual({ changed: true, previous: STOCK, warnings: [] });
     expect(sys.text(PATHS.anonrcBackup)).toBe(STOCK);
     expect(sys.text(PATHS.anonrc)).toBe(mergeAnonrc(STOCK, 8091));
-    expect(sys.commands()).toEqual([[PATHS.anonBin, ...VERIFY_ARGS].join(" ")]);
-    expect(VERIFY_ARGS).toEqual(["--defaults-anonrc", PATHS.anonDefaults, "-f", PATHS.anonrc, "--verify-config"]);
+    expect(sys.commands()).toEqual([VERIFY, VERIFY]); // the existing file first, then ours
+    expect(VERIFY_ARGS).toEqual(["--defaults-anonrc", PATHS.anonDefaults, "-f", PATHS.anonrc, "--RunAsDaemon", "0", "--verify-config"]);
+  });
+
+  test("the backup lives in the root-only state folder, 0600", async () => {
+    const sys = sysWith(STOCK);
+    await applyAnonrc(sys, 8091);
+    expect(PATHS.anonrcBackup).toBe("/etc/anyone-host/anonrc.bak");
+    expect((await sys.stat(PATHS.anonrcBackup))?.mode).toBe(0o600);
+    expect((await sys.stat(PATHS.stateDir))?.mode).toBe(0o700);
+    expect(await sys.exists("/etc/anon/anonrc.anyone-host.bak")).toBe(false);
+  });
+
+  test("an existing anonrc keeps its mode and group", async () => {
+    const sys = sysWith(STOCK).seedFile(PATHS.anonrc, STOCK, 0o600);
+    await sys.chown(PATHS.anonrc, 0, 108);
+    await applyAnonrc(sys, 8091);
+    expect(await sys.stat(PATHS.anonrc)).toMatchObject({ mode: 0o600, uid: 0, gid: 108 });
+  });
+
+  test("an existing anonrc that anon already rejects is left alone", async () => {
+    const sys = sysWith(USER, { code: 0 }, { code: 1, stdout: "[warn] Unknown option 'Bogus'. Failing." });
+    const before = sys.paths();
+    await expect(applyAnonrc(sys, 8091)).rejects.toThrow(/your existing anonrc already has an error: .*Unknown option 'Bogus'.*fix it first/);
+    expect(sys.text(PATHS.anonrc)).toBe(USER);
+    expect(sys.paths()).toEqual(before);
+  });
+
+  test("anon's error text on stdout only (empty stderr) reaches the message", async () => {
+    const sys = sysWith(USER, { code: 1, stdout: "Nov 28 12:00:00.000 [warn] Failed to parse/validate config: bad port", stderr: "" });
+    await expect(applyAnonrc(sys, 8091)).rejects.toThrow(/anon rejected the new config: .*bad port/);
+    expect(sys.text(PATHS.anonrc)).toBe(USER);
+  });
+
+  test("warns when HiddenService lines followed our block, since they attached to our service", async () => {
+    const sys = sysWith(`A 1\n${anonrcBlock(8091)}\n# mine\nHiddenServicePort 81 127.0.0.1:9000\n`);
+    const r = await applyAnonrc(sys, 8091);
+    expect(r.warnings).toHaveLength(1);
+    expect(r.warnings[0]).toContain("HiddenServicePort 81 127.0.0.1:9000");
+    expect(r.warnings[0]).toMatch(/anyone-host hidden service/);
+    const own = sysWith(`${anonrcBlock(8091)}HiddenServiceDir /var/lib/anon/other/\nHiddenServicePort 80 127.0.0.1:9000\n`);
+    expect((await applyAnonrc(own, 8091)).warnings).toEqual([]);
   });
 
   test("a second run changes nothing and never overwrites the first backup", async () => {
@@ -194,9 +245,7 @@ describe("applyAnonrc", () => {
   });
 
   test("a verify-config that times out is a failure and the previous file is put back", async () => {
-    const sys = new FakeSys()
-      .seedFile(PATHS.anonrc, USER)
-      .onExec((cmd) => (cmd === PATHS.anonBin ? { code: 124, stdout: "", stderr: "", timedOut: true } : undefined));
+    const sys = sysWith(USER, { code: 124, timedOut: true });
     await expect(applyAnonrc(sys, 8091)).rejects.toThrow(/could not check.*timed out.*previous config was put back/);
     expect(sys.text(PATHS.anonrc)).toBe(USER);
   });
@@ -219,7 +268,27 @@ describe("restoreAnonrc / unapplyAnonrc", () => {
     const sys = sysWith(mergeAnonrc(USER, 8091));
     expect(await unapplyAnonrc(sys)).toBe(true);
     expect(sys.text(PATHS.anonrc)).toBe(USER);
-    expect(sys.commands().length).toBe(1);
+    expect(sys.commands()).toEqual([VERIFY]);
     expect(await unapplyAnonrc(sys)).toBe(false);
+  });
+  test("unapplyAnonrc skips the check when anon is no longer installed", async () => {
+    const sys = sysWith(mergeAnonrc(USER, 8091));
+    await sys.rm(PATHS.anonBin);
+    expect(await unapplyAnonrc(sys)).toBe(true);
+    expect(sys.text(PATHS.anonrc)).toBe(USER);
+    expect(sys.commands()).toEqual([]);
+  });
+  test("unapplyAnonrc reports another problem left in anonrc after our block is gone", async () => {
+    const sys = sysWith(mergeAnonrc(USER, 8091), { code: 0 }, { code: 1, stdout: "[warn] Unknown option 'Bogus'" });
+    await expect(unapplyAnonrc(sys)).rejects.toThrow(
+      /your block was removed, but anon reports another problem in anonrc: .*Bogus.*anon was not restarted/,
+    );
+    expect(sys.text(PATHS.anonrc)).toBe(USER);
+  });
+  test("restoreAnonrc keeps the file's mode", async () => {
+    const sys = sysWith(anonrcBlock(8091)).seedFile(PATHS.anonrc, anonrcBlock(8091), 0o640);
+    await restoreAnonrc(sys, USER);
+    expect(await sys.stat(PATHS.anonrc)).toMatchObject({ mode: 0o640 });
+    expect(sys.text(PATHS.anonrc)).toBe(USER);
   });
 });
