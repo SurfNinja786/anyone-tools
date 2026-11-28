@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { parseArgs, runCli } from "../src/cli";
 import { COMMANDS } from "../src/commands";
 import { updateCommand } from "../src/commands/update";
-import { flushThenExit, parseSudoUid, type Ctx } from "../src/context";
+import { crashOnce, flushThenExit, parseSudoUid, type Ctx } from "../src/context";
 import { VERSION } from "../src/version";
 import { makeCtx } from "./helpers/ctx";
 
@@ -107,5 +107,19 @@ describe("flushThenExit (B15)", () => {
     });
     await flushThenExit([stream("stdout"), stream("stderr")], (code) => void events.push(`exit ${code}`), 3);
     expect(events).toEqual(["stdout flushed", "stderr flushed", "exit 3"]);
+  });
+});
+
+describe("crashOnce", () => {
+  test("a second crash while the first is flushing is neither logged nor exits again", () => {
+    const logs: string[] = [];
+    const exits: number[] = [];
+    const c = crashOnce((_l, m) => void logs.push(m), (code) => void exits.push(code));
+    c.log("error", "unhandledRejection: first");
+    c.exit(1);
+    c.log("error", "unhandledRejection: second, during the flush");
+    c.exit(1);
+    expect(logs).toEqual(["unhandledRejection: first"]);
+    expect(exits).toEqual([1]);
   });
 });

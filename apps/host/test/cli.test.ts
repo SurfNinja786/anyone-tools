@@ -222,6 +222,12 @@ describe("Rollback", () => {
     expect(reports).toEqual(["could not undo b: stuck"]);
     expect(await rb.run(() => {})).toEqual([]); // cleared
   });
+  test("an undo that returns false did nothing and is not listed", async () => {
+    const rb = new Rollback();
+    rb.add("anon config", async () => false);
+    rb.add("nginx site", async () => {});
+    expect(await rb.run(() => {})).toEqual(["nginx site"]);
+  });
   test("reports an undo error the way runCli would (describeError)", async () => {
     const rb = new Rollback();
     rb.add("restart anon", async () => {

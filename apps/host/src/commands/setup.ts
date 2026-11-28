@@ -130,19 +130,22 @@ export interface SetupOptions {
  * Undo for a setup that never finished (B1): whatever an earlier, interrupted run left is ours to
  * remove too, so this removes our block rather than restoring a "previous" file that may already
  * hold it. An anonrc that is nothing but our block was created by us: it goes, and anon is stopped,
- * so anon-generator does not start it again at boot (B9). Otherwise anon is restarted when this run
+ * so anon-generator does not start it again at boot (B9). Returns false when there was no block. Otherwise anon is restarted when this run
  * restarted it, or try-restarted (only if running) in case an interrupted run did.
  */
-async function removeOurAnonBlock(ctx: Ctx, restartedThisRun: boolean): Promise<void> {
+async function removeOurAnonBlock(ctx: Ctx, restartedThisRun: boolean): Promise<boolean> {
   const text = await readTextIfExists(ctx.sys, PATHS.anonrc);
-  if (text === null || !hasBlock(text)) return;
-  if (removeBlock(text) === "") {
+  if (text === null || !hasBlock(text)) return false; // nothing of ours: not reported as rolled back
+  // Only when nothing else is left AND there is no backup (applyAnonrc backs up any existing
+  // file, even an empty one) did we create the file; otherwise it is written back without the block.
+  if (removeBlock(text) === "" && !(await ctx.sys.exists(PATHS.anonrcBackup))) {
     await ctx.sys.rm(PATHS.anonrc);
     await stopUnit(ctx.sys, ANON_UNIT);
-    return;
+    return true;
   }
   await unapplyAnonrc(ctx.sys);
   await (restartedThisRun ? restartUnit(ctx.sys, ANON_UNIT) : tryRestartUnit(ctx.sys, ANON_UNIT));
+  return true;
 }
 
 /**

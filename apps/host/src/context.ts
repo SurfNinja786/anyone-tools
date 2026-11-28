@@ -140,3 +140,24 @@ export function terminalIO(
     },
   };
 }
+
+/**
+ * For installCrashHandlers: the first crash is logged and exits (after the flush); a second one
+ * that arrives while that flush runs is neither logged nor exits again.
+ */
+export function crashOnce(
+  log: (level: LogLevel, msg: string) => void,
+  exit: (code: number) => void,
+): { log: (level: LogLevel, msg: string) => void; exit: (code: number) => void } {
+  let exiting = false;
+  return {
+    log: (level, msg) => {
+      if (!exiting) log(level, msg);
+    },
+    exit: (code) => {
+      if (exiting) return;
+      exiting = true;
+      exit(code);
+    },
+  };
+}

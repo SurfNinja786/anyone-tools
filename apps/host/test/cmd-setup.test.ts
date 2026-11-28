@@ -423,3 +423,19 @@ test("an owner's own sites-available/anyone-site is never overwritten: setup fai
   expect(t.err.join("\n")).toContain(`${PATHS.nginxSiteAvailable} was not written by anyone-host. Move it out of the way, then run setup again`);
   expect(sys.text(PATHS.anonrc)).toBe(STOCK_ANONRC); // rolled back
 });
+
+test("an anonrc that was there but empty is written back empty on rollback, not deleted, and anon is not stopped", async () => {
+  const sys = machine({ anonrc: "", nginxTest: 1 });
+  expect(await setup(makeCtx({ sys, net: keyNet() }).ctx, yes)).toBe(1);
+  expect(sys.text(PATHS.anonrcBackup)).toBe("");
+  expect(sys.text(PATHS.anonrc)).toBe("");
+  expect(sys.commands()).not.toContain("systemctl stop anon@default");
+});
+
+test("the rollback report lists anon config only when a block was removed", async () => {
+  const sys = machine({ anonrc: "ORPort 9001\n" });
+  const t = makeCtx({ sys, net: keyNet() });
+  expect(await setup(t.ctx, yes)).toBe(1);
+  expect(t.err.join("\n")).toContain("Nothing to roll back.");
+  expect(t.err.join("\n")).not.toContain("anon config");
+});
