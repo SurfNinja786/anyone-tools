@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseAlertServer } from "../src/alerts";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK } from "../src/paths";
 import { defaultState, loadState, saveState, StateError, updateState, updateStateIfExists, validateState, type HostState } from "../src/state";
@@ -82,11 +83,28 @@ describe("validateState", () => {
       "https://ntfy.example.org:8443/",
       `http://${ADDRESS}`,
       `http://${ADDRESS.toUpperCase()}:80/`,
-      `http://${ADDRESS}:8080`,
     ]) {
       const s = full();
       s.alerts.server = server;
       expect(validateState(s).alerts.server).toBe(server);
+      expect(() => parseAlertServer(server)).not.toThrow();
+    }
+  });
+
+  test("refuses exactly the alert servers the sender refuses (final review M1)", () => {
+    for (const server of [
+      `http://${ADDRESS}:8080`, // a .anyone server must use port 80
+      `https://${ADDRESS}`, // a .anyone server is reached with http:// through the network
+      "https://mysite.anyone", // a short name, not an address
+      "http://ntfy.example.org", // clearnet must be https
+      "https://ntfy.sh/topic",
+      "https://user:pw@ntfy.sh",
+      "not a url",
+    ]) {
+      const s = full();
+      s.alerts.server = server;
+      expect(() => parseAlertServer(server)).toThrow();
+      expect(() => validateState(s)).toThrow(/alerts\.server/);
     }
   });
 

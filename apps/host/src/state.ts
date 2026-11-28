@@ -1,4 +1,5 @@
 import { DOMAIN_PATTERN, isValidAddress } from "@anyone-tools/hosts-list";
+import { parseAlertServer } from "./alert-server";
 import { withHostLock } from "./locks";
 import { PATHS, STATE_LOCK } from "./paths";
 import { readTextIfExists, writeFileAtomic, type Sys } from "./sys";
@@ -72,17 +73,14 @@ function fail(field: string): never {
   throw new StateError(`invalid value for "${field}"`);
 }
 
-/** Parses an alert server: https://host[:port], or http://<56-character address>.anyone[:port]. */
+/** Exactly what the sender accepts (parseAlertServer in alert-server.ts). */
 function validAlertServer(raw: string): boolean {
-  let u: URL;
   try {
-    u = new URL(raw);
+    parseAlertServer(raw);
+    return true;
   } catch {
     return false;
   }
-  if (u.username || u.password || u.search || u.hash || u.pathname !== "/") return false;
-  if (u.protocol === "https:") return true;
-  return u.protocol === "http:" && isValidAddress(u.hostname);
 }
 
 /** Checks every field; unknown keys are dropped. Throws StateError naming the first bad field. */
