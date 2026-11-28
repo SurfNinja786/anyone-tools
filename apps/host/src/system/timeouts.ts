@@ -17,6 +17,20 @@ export const TIMEOUTS = {
   nginxReload: 90_000,
   /** `systemctl restart <unit>` by default (anon@default stops gracefully, then rebuilds circuits). */
   restartUnit: 120_000,
+  /**
+   * apt-get waits this long for the dpkg lock (-o DPkg::Lock::Timeout). On a fresh server,
+   * unattended-upgrades and apt-daily hold it for the first few minutes after boot.
+   */
+  aptLockWaitSec: 300,
+  /**
+   * The lock wait (5 min) plus 15 min of work: a slow mirror for update; for install, downloading
+   * and configuring anon and nginx on a small VPS, which is normally 1-3 min. Lock wait + work
+   * always fits inside the deadline.
+   */
+  aptUpdate: 20 * 60_000,
+  aptInstall: 20 * 60_000,
+  /** debconf-set-selections fails at once on a locked database; it never waits. */
+  debconf: 60_000,
 } as const;
 
 /**

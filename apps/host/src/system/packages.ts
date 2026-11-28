@@ -2,6 +2,7 @@ import { sha256Hex } from "../hash";
 import { type HttpsResponse, type Net, NetError } from "../net";
 import { PATHS } from "../paths";
 import { ExecError, run, type Sys, writeFileAtomic } from "../sys";
+import { TIMEOUTS } from "./timeouts";
 
 export const ANON_REPO_URL = "https://deb.en.anyone.tech";
 export const ANON_KEY_URL = "https://deb.en.anyone.tech/anon.asc";
@@ -15,7 +16,15 @@ export const ANON_TERMS_URL = "https://www.anyone.io/terms";
 
 /** apt-get and debconf get no terminal; the parent environment is not inherited (see ExecOptions.env). */
 const NONINTERACTIVE = { DEBIAN_FRONTEND: "noninteractive" };
-const APT_TIMEOUT_MS = 15 * 60_000;
+/** Wait for the dpkg lock instead of failing at once. */
+const APT_LOCK_WAIT = ["-o", `DPkg::Lock::Timeout=${TIMEOUTS.aptLockWaitSec}`];
+/**
+ * /etc/anon/anonrc is a conffile and we edit it. On an upgrade that ships a new anonrc, keep ours
+ * (confold) and take the default for anything else (confdef), instead of a prompt that fails with
+ * "end of file on stdin at conffile prompt" and leaves anon half-configured.
+ */
+const KEEP_CONFFILES = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"];
+const CHECK_BUSY = "Wait a few minutes, or check with: ps aux | grep -E 'apt|dpkg', before running setup again.";
 
 export class PackagesError extends Error {
   constructor(message: string) {
@@ -73,23 +82,41 @@ export async function ensureAnonRepo(sys: Sys, net: Net, codename: string, keySh
 
 /** Records the owner's acceptance of the Anyone terms so the anon package's preinst lets it install. */
 export async function preseedTerms(sys: Sys): Promise<void> {
-  await run(sys, "debconf-set-selections", [], { input: "anon anon/terms boolean true\n", env: NONINTERACTIVE });
+  try {
+    await run(sys, "debconf-set-selections", [], {
+      input: "anon anon/terms boolean true\n",
+      env: NONINTERACTIVE,
+      timeoutMs: TIMEOUTS.debconf,
+    });
+  } catch (e) {
+    if (!(e instanceof ExecError)) throw e;
+    throw new PackagesError(
+      `could not record that you accepted the Anyone terms: ${e.message}. apt or dpkg may be busy ` +
+        `(debconf's database is locked while they run). ${CHECK_BUSY}`,
+    );
+  }
 }
 
 /** apt-get update, then install anon and nginx without prompts. Upgrades an older anon. */
 export async function installPackages(sys: Sys): Promise<void> {
   try {
-    await run(sys, "apt-get", ["update"], { env: NONINTERACTIVE, timeoutMs: APT_TIMEOUT_MS });
-    await run(sys, "apt-get", ["install", "-y", "--no-install-recommends", "anon", "nginx"], {
+    await run(sys, "apt-get", [...APT_LOCK_WAIT, "update"], { env: NONINTERACTIVE, timeoutMs: TIMEOUTS.aptUpdate });
+    await run(sys, "apt-get", [...APT_LOCK_WAIT, ...KEEP_CONFFILES, "install", "-y", "--no-install-recommends", "anon", "nginx"], {
       env: NONINTERACTIVE,
-      timeoutMs: APT_TIMEOUT_MS,
+      timeoutMs: TIMEOUTS.aptInstall,
     });
   } catch (e) {
     if (e instanceof ExecError && e.timedOut) {
       // Only apt-get itself is killed on a timeout; its dpkg children may keep running.
       throw new PackagesError(
         `installing packages timed out: ${e.message}. apt or dpkg may still be running in the background. ` +
-          `Wait a few minutes, or check with: ps aux | grep -E 'apt|dpkg', before running setup again.`,
+          CHECK_BUSY,
+      );
+    }
+    if (e instanceof ExecError && /Could not get lock|Unable to acquire the dpkg frontend lock/.test(e.stderr)) {
+      throw new PackagesError(
+        `another apt or dpkg is running, and it still held the package lock after ${TIMEOUTS.aptLockWaitSec / 60} minutes ` +
+          `(on a new server this is usually the automatic updates). ${CHECK_BUSY} apt said: ${e.message}`,
       );
     }
     if (e instanceof ExecError) throw new PackagesError(`installing packages failed: ${e.message}`);

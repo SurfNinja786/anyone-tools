@@ -13,6 +13,7 @@ import {
 } from "../src/system/packages";
 import { fakeNet } from "./helpers/fake-net";
 import { FakeSys } from "./helpers/fake-sys";
+import { TIMEOUTS } from "../src/system/timeouts";
 
 const KEY = new TextEncoder().encode("-----BEGIN PGP PUBLIC KEY BLOCK-----\ntest key\n-----END PGP PUBLIC KEY BLOCK-----\n");
 const KEY_HASH = sha256Hex(KEY);
@@ -78,30 +79,81 @@ describe("preseedTerms and installPackages", () => {
     expect(sys.calls[0]).toEqual({
       cmd: "debconf-set-selections",
       args: [],
-      opts: { input: "anon anon/terms boolean true\n", env: { DEBIAN_FRONTEND: "noninteractive" } },
+      opts: { input: "anon anon/terms boolean true\n", env: { DEBIAN_FRONTEND: "noninteractive" }, timeoutMs: TIMEOUTS.debconf },
     });
+  });
+
+  test("a debconf failure is a PackagesError saying apt or dpkg may be busy", async () => {
+    const sys = new FakeSys().onExec((cmd) =>
+      cmd === "debconf-set-selections"
+        ? { code: 1, stdout: "", stderr: 'debconf: DbDriver "config": /var/cache/debconf/config.dat is locked by another process' }
+        : undefined,
+    );
+    const err = await preseedTerms(sys).catch((e) => e);
+    expect(err).toBeInstanceOf(PackagesError);
+    expect(err.message).toContain("is locked by another process");
+    expect(err.message).toMatch(/apt or dpkg may be busy/);
+    expect(err.message).toContain("ps aux | grep -E 'apt|dpkg'");
   });
 
   test("runs apt-get update then a non-interactive install of anon and nginx", async () => {
     const sys = new FakeSys();
     await installPackages(sys);
-    expect(sys.commands()).toEqual(["apt-get update", "apt-get install -y --no-install-recommends anon nginx"]);
-    for (const c of sys.calls) {
-      expect(c.opts?.env).toEqual({ DEBIAN_FRONTEND: "noninteractive" });
-      expect(c.opts?.timeoutMs).toBe(15 * 60_000);
-    }
+    expect(sys.commands()).toEqual([
+      "apt-get -o DPkg::Lock::Timeout=300 update",
+      "apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold " +
+        "install -y --no-install-recommends anon nginx",
+    ]);
+    for (const c of sys.calls) expect(c.opts?.env).toEqual({ DEBIAN_FRONTEND: "noninteractive" });
+  });
+
+  test("the apt timeouts cover the 5-minute lock wait plus 15 minutes of work", async () => {
+    expect(TIMEOUTS.aptLockWaitSec).toBe(300);
+    expect(TIMEOUTS.aptUpdate).toBe(20 * 60_000);
+    expect(TIMEOUTS.aptInstall).toBe(20 * 60_000);
+    const sys = new FakeSys();
+    await installPackages(sys);
+    expect(sys.calls.map((c) => c.opts?.timeoutMs)).toEqual([TIMEOUTS.aptUpdate, TIMEOUTS.aptInstall]);
+  });
+
+  test("an upgrade keeps our edited /etc/anon/anonrc instead of stopping at the conffile prompt", async () => {
+    const sys = new FakeSys();
+    await installPackages(sys);
+    const install = sys.calls[1]!.args;
+    expect(install.join(" ")).toContain("-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold");
+    expect(install.indexOf("Dpkg::Options::=--force-confold")).toBeLessThan(install.indexOf("install"));
+  });
+
+  test("the dpkg lock still held after the wait gives a clear error", async () => {
+    const sys = new FakeSys().onExec((cmd, args) =>
+      cmd === "apt-get" && args.includes("install")
+        ? {
+            code: 100,
+            stdout: "",
+            stderr:
+              "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1234 (unattended-upgr)\n" +
+              "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?",
+          }
+        : undefined,
+    );
+    const err = await installPackages(sys).catch((e) => e);
+    expect(err).toBeInstanceOf(PackagesError);
+    expect(err.message).toMatch(/another apt or dpkg is running/);
+    expect(err.message).toMatch(/automatic updates/);
+    expect(err.message).toContain("ps aux | grep -E 'apt|dpkg'");
+    expect(err.message).toContain("unattended-upgr");
   });
 
   test("an apt failure is a PackagesError that keeps apt's message", async () => {
     const sys = new FakeSys().onExec((cmd, args) =>
-      cmd === "apt-get" && args[0] === "install" ? { code: 100, stdout: "", stderr: "E: Unable to locate package anon" } : undefined,
+      cmd === "apt-get" && args.includes("install") ? { code: 100, stdout: "", stderr: "E: Unable to locate package anon" } : undefined,
     );
     await expect(installPackages(sys)).rejects.toThrow(/Unable to locate package anon/);
   });
 
   test("a timeout says so, and warns that apt or dpkg may still be running", async () => {
     const sys = new FakeSys().onExec((cmd, args) =>
-      cmd === "apt-get" && args[0] === "install" ? { code: 124, stdout: "", stderr: "", timedOut: true } : undefined,
+      cmd === "apt-get" && args.includes("install") ? { code: 124, stdout: "", stderr: "", timedOut: true } : undefined,
     );
     const err = await installPackages(sys).catch((e) => e);
     expect(err).toBeInstanceOf(PackagesError);
