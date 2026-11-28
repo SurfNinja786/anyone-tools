@@ -6,7 +6,8 @@ import type { Sys } from "../sys";
 import { asSourceChanged, dotAncestor, SourceChangedError, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
 
 export const KEEP_RELEASES = 3;
-const RELEASE_ID = /^\d{8}T\d{6}Z(?:-\d{1,3})?$/;
+/** A UTC timestamp, plus a zero-padded counter for a second publish in the same second, so names sort by age. */
+const RELEASE_ID = /^\d{8}T\d{6}Z(?:-\d{3})?$/;
 
 export class PublishError extends Error {
   constructor(message: string) {
@@ -68,16 +69,24 @@ export async function publishSite(
 
       await sys.mkdir(webRoot, 0o755);
       await sys.mkdir(releases, 0o755);
+      // Leftovers from an interrupted run: staging folders and temp links for the swap.
       for (const name of await sys.readdir(releases)) {
         if (name.startsWith(".staging-")) await sys.rm(posix.join(releases, name), { recursive: true });
       }
-
-      const base = releaseId(opts.now);
-      let id = base;
-      for (let n = 1; await sys.exists(posix.join(releases, id)); n++) {
-        if (n > 999) throw new PublishError("too many releases in the same second");
-        id = `${base}-${n}`;
+      for (const name of await sys.readdir(webRoot)) {
+        if (name.startsWith(".current-") && name.endsWith(".tmp")) await sys.rm(posix.join(webRoot, name));
       }
+
+      // Above every release from the same second, never a freed (pruned) lower name, so ids keep sorting by age.
+      const base = releaseId(opts.now);
+      let last = -1;
+      for (const name of await sys.readdir(releases)) {
+        if (name === base) last = Math.max(last, 0);
+        else if (name.startsWith(`${base}-`) && RELEASE_ID.test(name)) last = Math.max(last, Number(name.slice(base.length + 1)));
+      }
+      if (last >= 999) throw new PublishError("too many releases in the same second");
+      const id = last < 0 ? base : `${base}-${String(last + 1).padStart(3, "0")}`;
+      if (await sys.exists(posix.join(releases, id))) throw new PublishError(`${posix.join(releases, id)} already exists`);
 
       const staging = posix.join(releases, `.staging-${id}`);
       let files = 0;

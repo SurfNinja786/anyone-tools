@@ -48,10 +48,19 @@ describe("publishSite", () => {
     const sys = src();
     const a = await publishSite(sys, "/home/me/site", { now: T0 });
     const b = await publishSite(sys, "/home/me/site", { now: T0 });
-    expect([a.id, b.id]).toEqual(["20261128T101500Z", "20261128T101500Z-1"]);
+    expect([a.id, b.id]).toEqual(["20261128T101500Z", "20261128T101500Z-001"]);
   });
 
-  test("refuses a symlink that points outside the folder, and changes nothing", async () => {
+  test("12 publishes in the same second: zero-padded ids sort right, and pruning keeps the 3 newest", async () => {
+    const sys = src();
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i++) ids.push((await publishSite(sys, "/home/me/site", { now: T0 })).id);
+    expect(ids[11]).toBe("20261128T101500Z-011");
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual(["20261128T101500Z-009", "20261128T101500Z-010", "20261128T101500Z-011"]);
+    expect(await sys.readlink(PATHS.currentLink)).toBe("releases/20261128T101500Z-011");
+  });
+
+  test("refuses a symlink whose target uses .. or starts with /, and changes nothing", async () => {
     const sys = src().seedLink("/home/me/site/secret", "../../../etc/shadow");
     const before = sys.paths();
     await expect(publishSite(sys, "/home/me/site", { now: T0 })).rejects.toThrow(
@@ -85,10 +94,14 @@ describe("publishSite", () => {
     expect((await publishSite(sys, "/s", { now: T0 })).hasIndex).toBe(false);
   });
 
-  test("removes leftover staging folders from an interrupted run", async () => {
-    const sys = src().seedFile(`${PATHS.releasesDir}/.staging-20200101T000000Z/x`, "old");
+  test("removes leftover staging folders and temp links from an interrupted run", async () => {
+    const sys = src()
+      .seedFile(`${PATHS.releasesDir}/.staging-20200101T000000Z/x`, "old")
+      .seedLink(`${PATHS.webRoot}/.current-20200101T000000Z.tmp`, "releases/20200101T000000Z")
+      .seedFile(`${PATHS.webRoot}/.keep-me`, "not ours");
     await publishSite(sys, "/home/me/site", { now: T0 });
     expect(await sys.readdir(PATHS.releasesDir)).toEqual(["20261128T101500Z"]);
+    expect(await sys.readdir(PATHS.webRoot)).toEqual([".keep-me", "current", "releases"]);
   });
 
   test("a copy failure removes the staging folder and leaves current alone", async () => {
