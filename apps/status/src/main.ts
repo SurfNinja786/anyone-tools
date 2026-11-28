@@ -1,4 +1,4 @@
-import { fetchVerifiedHostsList, httpGet, socksDial, tcpReachable } from "@anyone-tools/hosts-list";
+import { socksDial } from "@anyone-tools/hosts-list";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { loadConfig, msUntilNextMark, type StatusConfig } from "./config";
@@ -6,6 +6,7 @@ import { StatusDb } from "./db";
 import { formatLogLine, installCrashHandlers } from "./log";
 import { sweepTempFiles, writeAtomic } from "./render";
 import { runRound, type LogLevel } from "./round";
+import { buildDeps } from "./wire";
 
 const journald = Boolean(process.env.JOURNAL_STREAM);
 const log = (level: LogLevel, msg: string) =>
@@ -29,25 +30,12 @@ try {
   log("error", `anyone-status: cannot open database at ${cfg.dbPath}: ${String((e as Error).message ?? e)}`);
   process.exit(1);
 }
-const dial = socksDial({ host: cfg.socksHost, port: cfg.socksPort });
-
-const deps = {
+const deps = buildDeps(cfg, {
+  dial: socksDial({ host: cfg.socksHost, port: cfg.socksPort }),
   db,
-  socksReachable: () => tcpReachable(cfg.socksHost, cfg.socksPort, 3_000),
-  fetchList: () =>
-    fetchVerifiedHostsList({
-      get: (host, path) => httpGet(dial, host, path, { timeoutMs: cfg.listTimeoutMs, readBody: true, maxBodyBytes: 2_000_000 }),
-      now: () => new Date(),
-    }),
-  probe: async (address: string) => {
-    const r = await httpGet(dial, address, "/", { timeoutMs: cfg.siteTimeoutMs, readBody: false });
-    return { status: r.status, ms: r.ms };
-  },
-  now: () => Date.now(),
-  concurrency: cfg.concurrency,
   log,
-  write: (name: string, content: string) => writeAtomic(cfg.outDir, name, content),
-};
+  write: (name, content) => writeAtomic(cfg.outDir, name, content),
+});
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.on(sig, () => {
