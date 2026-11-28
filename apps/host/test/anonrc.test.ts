@@ -4,6 +4,8 @@ import {
   anonrcBlock,
   AnonrcError,
   applyAnonrc,
+  findIncludes,
+  findNonAnonymousSettings,
   findRelaySettings,
   hasBlock,
   mergeAnonrc,
@@ -92,6 +94,27 @@ describe("findRelaySettings", () => {
     expect(findRelaySettings(text)).toEqual(["orport 443", "ExitRelay 1", "ExitPolicy accept *:80", "BridgeRelay 1", "DirPort 9030"]);
     expect(findRelaySettings(STOCK)).toEqual([]);
   });
+  test("a leading + or / on the key is stripped", () => {
+    expect(findRelaySettings("+ORPort 9001\n/ORPort 9001\n+SocksPort 9150\n")).toEqual(["+ORPort 9001", "/ORPort 9001"]);
+  });
+  test("an inline # comment is not part of the value", () => {
+    expect(findRelaySettings("ORPort 0 # off\nDirPort 0 #x\nExitRelay 0 # no\n")).toEqual([]);
+    expect(findRelaySettings("ORPort 9001 # on\n")).toEqual(["ORPort 9001 # on"]);
+  });
+  test("keys match in any case", () => {
+    expect(findRelaySettings("oRpOrT 443\nexitRELAY 1\nEXITPOLICY ACCEPT *:*\nbridgerelay 1\n")).toHaveLength(4);
+  });
+});
+
+describe("findNonAnonymousSettings and findIncludes", () => {
+  test("non-anonymous hidden-service modes are found, in any case, outside our block", () => {
+    const text = "HiddenServiceNonAnonymousMode 1\nhiddenservicesinglehopmode 1 # fast\nHiddenServiceSingleHopMode 0\n";
+    expect(findNonAnonymousSettings(text)).toEqual(["HiddenServiceNonAnonymousMode 1", "hiddenservicesinglehopmode 1 # fast"]);
+    expect(findNonAnonymousSettings(STOCK)).toEqual([]);
+  });
+  test("%include lines are found; comments are not", () => {
+    expect(findIncludes("%include /etc/anon/anonrc.d\n# %include /x\n%INCLUDE /y\n")).toEqual(["%include /etc/anon/anonrc.d", "%INCLUDE /y"]);
+  });
 });
 
 function sysWith(anonrc: string | null, verify: { code: number; stderr?: string } = { code: 0 }) {
@@ -106,7 +129,7 @@ describe("applyAnonrc", () => {
   test("backs up the original once, writes the block, runs verify-config with the unit's arguments", async () => {
     const sys = sysWith(STOCK);
     const r = await applyAnonrc(sys, 8091);
-    expect(r).toEqual({ changed: true, previous: STOCK });
+    expect(r).toEqual({ changed: true, previous: STOCK, warnings: [] });
     expect(sys.text(PATHS.anonrcBackup)).toBe(STOCK);
     expect(sys.text(PATHS.anonrc)).toBe(mergeAnonrc(STOCK, 8091));
     expect(sys.commands()).toEqual([[PATHS.anonBin, ...VERIFY_ARGS].join(" ")]);
@@ -128,6 +151,42 @@ describe("applyAnonrc", () => {
     expect(await sys.exists(PATHS.anonrcBackup)).toBe(false);
   });
 
+  test("refuses +ORPort and /ORPort", async () => {
+    await expect(applyAnonrc(sysWith("+ORPort 9001\n"), 8091)).rejects.toThrow(/relay settings.*\+ORPort 9001/);
+    await expect(applyAnonrc(sysWith("/ORPort 9001\n"), 8091)).rejects.toThrow(/relay settings.*\/ORPort 9001/);
+  });
+
+  test("accepts ORPort 0 with an inline comment", async () => {
+    expect((await applyAnonrc(sysWith("ORPort 0 # x\n"), 8091)).changed).toBe(true);
+  });
+
+  test("refuses a %include, which it cannot check, and changes nothing", async () => {
+    const sys = sysWith("%include /etc/anon/anonrc.d\n");
+    const before = sys.paths();
+    await expect(applyAnonrc(sys, 8091)).rejects.toThrow(
+      "anyone-host can't check included files for relay settings. Remove the %include or move those settings into anonrc, then run setup again.",
+    );
+    expect(sys.paths()).toEqual(before);
+    expect(sys.text(PATHS.anonrc)).toBe("%include /etc/anon/anonrc.d\n");
+  });
+
+  test("refuses non-anonymous hidden-service modes, saying they reveal the server's location", async () => {
+    await expect(applyAnonrc(sysWith("HiddenServiceNonAnonymousMode 1\n"), 8091)).rejects.toThrow(
+      /HiddenServiceNonAnonymousMode 1.*reveal this server's location/,
+    );
+    await expect(applyAnonrc(sysWith("HiddenServiceSingleHopMode 1\n"), 8091)).rejects.toThrow(/reveal this server's location/);
+  });
+
+  test("warns, but goes on, when another anon instance is configured", async () => {
+    const sys = sysWith(STOCK).seedFile(`${PATHS.anonInstancesDir}/relay/anonrc`, "ORPort 9001\n");
+    const r = await applyAnonrc(sys, 8091);
+    expect(r.changed).toBe(true);
+    expect(r.warnings).toEqual(["another anon instance is configured; anyone-host only checks /etc/anon/anonrc"]);
+    expect(PATHS.anonInstancesDir).toBe("/etc/anon/instances");
+    const empty = sysWith(STOCK).seedDir(PATHS.anonInstancesDir);
+    expect((await applyAnonrc(empty, 8091)).warnings).toEqual([]);
+  });
+
   test("when anon rejects the new config, the previous file is put back", async () => {
     const sys = sysWith(USER, { code: 1, stderr: "[warn] Failed to parse/validate config" });
     await expect(applyAnonrc(sys, 8091)).rejects.toThrow(/anon rejected.*Failed to parse/);
@@ -144,7 +203,7 @@ describe("applyAnonrc", () => {
 
   test("a missing anonrc is created, with no backup", async () => {
     const sys = sysWith(null);
-    expect(await applyAnonrc(sys, 8091)).toEqual({ changed: true, previous: null });
+    expect(await applyAnonrc(sys, 8091)).toEqual({ changed: true, previous: null, warnings: [] });
     expect(sys.text(PATHS.anonrc)).toBe(anonrcBlock(8091));
     expect(await sys.exists(PATHS.anonrcBackup)).toBe(false);
   });

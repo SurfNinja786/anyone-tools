@@ -65,20 +65,53 @@ export function mergeAnonrc(text: string, port: number): string {
   return rest ? `${rest}\n${anonrcBlock(port)}` : anonrcBlock(port);
 }
 
-/** Lines outside our block that would make this machine a relay, bridge or exit. */
-export function findRelaySettings(text: string): string[] {
-  const found: string[] = [];
+interface Setting {
+  /** The original line, trimmed. */
+  line: string;
+  /** Lowercased, with a leading "+" (append) or "/" (clear) removed. "%include" stays as is. */
+  key: string;
+  /** Without an inline "# comment", trimmed. */
+  value: string;
+}
+
+/** Every setting line outside our block. */
+function settings(text: string): Setting[] {
+  const out: Setting[] = [];
   for (const raw of removeBlock(text).split("\n")) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
     const [key = "", ...rest] = line.split(/\s+/);
-    const value = rest.join(" ");
-    const k = key.toLowerCase();
-    if ((k === "orport" || k === "dirport") && value !== "0") found.push(line);
-    else if ((k === "exitrelay" || k === "bridgerelay") && value === "1") found.push(line);
-    else if (k === "exitpolicy" && /\baccept/i.test(value)) found.push(line);
+    const hash = rest.join(" ").indexOf("#");
+    const value = (hash < 0 ? rest.join(" ") : rest.join(" ").slice(0, hash)).trim();
+    out.push({ line, key: key.toLowerCase().replace(/^[+/]/, ""), value });
   }
-  return found;
+  return out;
+}
+
+/** Lines outside our block that would make this machine a relay, bridge or exit. */
+export function findRelaySettings(text: string): string[] {
+  return settings(text)
+    .filter(({ key: k, value }) => {
+      if (k === "orport" || k === "dirport") return value !== "0";
+      if (k === "exitrelay" || k === "bridgerelay") return value === "1";
+      if (k === "exitpolicy") return /\baccept/i.test(value);
+      return false;
+    })
+    .map((s) => s.line);
+}
+
+/** Lines outside our block that make hidden services non-anonymous (one-hop, server location known). */
+export function findNonAnonymousSettings(text: string): string[] {
+  return settings(text)
+    .filter((s) => (s.key === "hiddenservicenonanonymousmode" || s.key === "hiddenservicesinglehopmode") && s.value === "1")
+    .map((s) => s.line);
+}
+
+/** %include lines outside our block: the included files are not checked, so they are refused. */
+export function findIncludes(text: string): string[] {
+  return settings(text)
+    .filter((s) => s.key === "%include")
+    .map((s) => s.line);
 }
 
 async function verify(sys: Sys): Promise<void> {
@@ -89,6 +122,39 @@ export interface AnonrcChange {
   changed: boolean;
   /** The content before this run (null: there was no file), for rollback. */
   previous: string | null;
+  /** Things the owner should know; the change went ahead. */
+  warnings: string[];
+}
+
+/** Throws on anything that must not run next to our hidden service. */
+function refuseUnsafe(text: string): void {
+  const includes = findIncludes(text);
+  if (includes.length > 0) {
+    throw new AnonrcError(
+      `${PATHS.anonrc} has ${includes.join("; ")}. anyone-host can't check included files for relay settings. ` +
+        `Remove the %include or move those settings into anonrc, then run setup again.`,
+    );
+  }
+  const relay = findRelaySettings(text);
+  if (relay.length > 0) {
+    throw new AnonrcError(
+      `${PATHS.anonrc} has relay settings (${relay.join("; ")}). A hidden service on a relay machine can be linked ` +
+        `to the relay's public IP, so anyone-host only runs next to a client-only anon. Remove these lines, or use another machine.`,
+    );
+  }
+  const open = findNonAnonymousSettings(text);
+  if (open.length > 0) {
+    throw new AnonrcError(
+      `${PATHS.anonrc} has ${open.join("; ")}. That makes hidden services non-anonymous: it would reveal this server's ` +
+        `location (its IP address). Remove these lines, then run setup again.`,
+    );
+  }
+}
+
+async function otherInstancesWarning(sys: Sys): Promise<string[]> {
+  if ((await sys.stat(PATHS.anonInstancesDir))?.type !== "dir") return [];
+  if ((await sys.readdir(PATHS.anonInstancesDir)).length === 0) return [];
+  return [`another anon instance is configured; anyone-host only checks ${PATHS.anonrc}`];
 }
 
 /**
@@ -98,15 +164,10 @@ export interface AnonrcChange {
 export async function applyAnonrc(sys: Sys, port: number): Promise<AnonrcChange> {
   const previous = await readTextIfExists(sys, PATHS.anonrc);
   const current = previous ?? "";
-  const relay = findRelaySettings(current);
-  if (relay.length > 0) {
-    throw new AnonrcError(
-      `${PATHS.anonrc} has relay settings (${relay.join("; ")}). A hidden service on a relay machine can be linked ` +
-        `to the relay's public IP, so anyone-host only runs next to a client-only anon. Remove these lines, or use another machine.`,
-    );
-  }
+  refuseUnsafe(current);
+  const warnings = await otherInstancesWarning(sys);
   const next = mergeAnonrc(current, port);
-  if (next === current) return { changed: false, previous };
+  if (next === current) return { changed: false, previous, warnings };
   if (previous !== null && !(await sys.exists(PATHS.anonrcBackup))) {
     await sys.writeFile(PATHS.anonrcBackup, previous, 0o644);
   }
@@ -120,7 +181,7 @@ export async function applyAnonrc(sys: Sys, port: number): Promise<AnonrcChange>
     const what = e instanceof ExecError && e.timedOut ? "anon could not check the new config" : "anon rejected the new config";
     throw new AnonrcError(`${what}: ${why}. Your previous config was put back.`);
   }
-  return { changed: true, previous };
+  return { changed: true, previous, warnings };
 }
 
 /** Puts back exactly what was there before (null: remove the file). */

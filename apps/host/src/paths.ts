@@ -9,6 +9,8 @@ export const PATHS = {
   anonrc: "/etc/anon/anonrc",
   anonrcBackup: "/etc/anon/anonrc.anyone-host.bak",
   anonDefaults: "/usr/share/anon/anon-service-defaults-anonrc",
+  /** Extra anon@<name> instances (anon-generator); anyone-host does not check their configs. */
+  anonInstancesDir: "/etc/anon/instances",
   anonDataDir: "/var/lib/anon",
   hsDir: "/var/lib/anon/anyone-site",
   hsHostname: "/var/lib/anon/anyone-site/hostname",
