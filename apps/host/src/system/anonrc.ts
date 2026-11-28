@@ -48,6 +48,18 @@ function findBlock(lines: string[]): { start: number; end: number } | null {
   return { start: begins[0]!, end: ends[0]! };
 }
 
+/** The site port in our block (HiddenServicePort 80 127.0.0.1:<port>), or null. */
+export function blockPort(text: string): number | null {
+  const lines = text.split("\n");
+  const span = findBlock(lines);
+  if (!span) return null;
+  for (const l of lines.slice(span.start, span.end)) {
+    const m = /^\s*HiddenServicePort\s+80\s+127\.0\.0\.1:(\d{4,5})\s*$/.exec(l);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
 export function hasBlock(text: string): boolean {
   return findBlock(text.split("\n")) !== null;
 }

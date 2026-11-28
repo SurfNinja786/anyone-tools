@@ -15,6 +15,7 @@ import {
   unapplyAnonrc,
   VERIFY_ARGS,
 } from "../src/system/anonrc";
+import { blockPort } from "../src/system/anonrc";
 import { FakeSys } from "./helpers/fake-sys";
 
 const STOCK = "## Configuration file for a typical Anon user\n#SocksPort 9050\n#ORPort 9001\n";
@@ -363,5 +364,13 @@ describe("restoreAnonrc / unapplyAnonrc", () => {
     await restoreAnonrc(sys, USER);
     expect(await sys.stat(PATHS.anonrc)).toMatchObject({ mode: 0o640 });
     expect(sys.text(PATHS.anonrc)).toBe(USER);
+  });
+});
+
+describe("blockPort (Phase 5b review)", () => {
+  test("the port in our block, or null", () => {
+    expect(blockPort(mergeAnonrc("Log notice syslog\n", 8095))).toBe(8095);
+    expect(blockPort("HiddenServicePort 80 127.0.0.1:8095\n")).toBeNull(); // not in our block
+    expect(blockPort("")).toBeNull();
   });
 });

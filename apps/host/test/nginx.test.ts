@@ -10,6 +10,7 @@ import {
   removeNginxSite,
   undoNginx,
 } from "../src/system/nginx";
+import { existingSitePort, foreignNginxSite } from "../src/system/nginx";
 import { FakeSys } from "./helpers/fake-sys";
 
 describe("nginxSiteConfig", () => {
@@ -142,5 +143,31 @@ describe("removeNginxSite", () => {
     expect(await sys.exists(PATHS.nginxSiteEnabled)).toBe(false);
     expect(await sys.readlink(PATHS.nginxDefaultEnabled)).toBe(PATHS.nginxDefaultAvailable);
     expect(sys.commands().slice(-2)).toEqual(["nginx -t", "systemctl reload-or-restart nginx"]);
+  });
+});
+
+describe("whose site is it (Phase 5b review)", () => {
+  test("ours, absent, or foreign; the port of our existing site", async () => {
+    const sys = new FakeSys();
+    expect(await foreignNginxSite(sys)).toBeNull();
+    expect(await existingSitePort(sys)).toBeNull();
+    sys.seedFile(PATHS.nginxSiteAvailable, nginxSiteConfig(8093)).seedLink(PATHS.nginxSiteEnabled, "../sites-available/anyone-site");
+    expect(await foreignNginxSite(sys)).toBeNull();
+    expect(await existingSitePort(sys)).toBe(8093);
+    sys.seedFile(PATHS.nginxSiteAvailable, "server { listen 8093; }\n");
+    expect(await foreignNginxSite(sys)).toContain("not written by anyone-host");
+    expect(await existingSitePort(sys)).toBeNull();
+    sys.seedFile(PATHS.nginxSiteAvailable, nginxSiteConfig(8093));
+    sys.nodes.delete(PATHS.nginxSiteEnabled);
+    sys.seedLink(PATHS.nginxSiteEnabled, "/etc/nginx/other");
+    expect(await foreignNginxSite(sys)).toContain("/etc/nginx/other");
+  });
+
+  test("installNginxSite calls beforeDisableDefault right before removing the default link", async () => {
+    const sys = new FakeSys().seedFile(PATHS.nginxDefaultAvailable, "x").seedLink(PATHS.nginxDefaultEnabled, PATHS.nginxDefaultAvailable);
+    let linkThen = null as boolean | null;
+    await installNginxSite(sys, 8091, { disableDefault: true, beforeDisableDefault: async () => void (linkThen = await sys.exists(PATHS.nginxDefaultEnabled)) });
+    expect(linkThen).toBe(true);
+    expect(await sys.exists(PATHS.nginxDefaultEnabled)).toBe(false);
   });
 });

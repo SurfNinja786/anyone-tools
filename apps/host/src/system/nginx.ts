@@ -86,7 +86,40 @@ async function siteLinkMissing(sys: Sys): Promise<boolean> {
   );
 }
 
-export async function installNginxSite(sys: Sys, port: number, opts: { disableDefault: boolean }): Promise<NginxUndo> {
+const MANAGED = "# Managed by anyone-host.";
+const OUR_LINKS = [PATHS.nginxSiteAvailable, "../sites-available/anyone-site"];
+
+/**
+ * Null when the site files are anyone-host's or absent; otherwise why they are not ours (a config
+ * without our header, or a sites-enabled entry that is not our link). Uninstall never deletes them then.
+ */
+export async function foreignNginxSite(sys: Sys): Promise<string | null> {
+  const text = await readTextIfExists(sys, PATHS.nginxSiteAvailable);
+  if (text !== null && !text.startsWith(MANAGED)) return `${PATHS.nginxSiteAvailable} was not written by anyone-host`;
+  const st = await sys.stat(PATHS.nginxSiteEnabled);
+  if (!st) return null;
+  const target = st.type === "symlink" ? await sys.readlink(PATHS.nginxSiteEnabled) : null;
+  if (target !== null && OUR_LINKS.includes(target)) return null;
+  return `${PATHS.nginxSiteEnabled} is not anyone-host's link${target === null ? "" : ` (it points to ${target})`}`;
+}
+
+/** The port of anyone-host's existing nginx site (an interrupted setup's), or null. */
+export async function existingSitePort(sys: Sys): Promise<number | null> {
+  const text = await readTextIfExists(sys, PATHS.nginxSiteAvailable);
+  if (text === null || !text.startsWith(MANAGED)) return null;
+  const m = /^\s*listen 127\.0\.0\.1:(\d{4,5});/m.exec(text);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * `beforeDisableDefault` runs right before the stock default site's link is removed, so the caller
+ * can record that first (a run killed right after the removal still knows to restore it).
+ */
+export async function installNginxSite(
+  sys: Sys,
+  port: number,
+  opts: { disableDefault: boolean; beforeDisableDefault?: () => Promise<void> },
+): Promise<NginxUndo> {
   const config = nginxSiteConfig(port); // checks the port before anything is touched
   const linkMissing = await siteLinkMissing(sys);
   const undo: NginxUndo = {
@@ -103,6 +136,7 @@ export async function installNginxSite(sys: Sys, port: number, opts: { disableDe
       undo.createdLink = true;
     }
     if (opts.disableDefault && (await defaultSiteEnabled(sys))) {
+      await opts.beforeDisableDefault?.();
       await sys.rm(PATHS.nginxDefaultEnabled);
       undo.disabledDefault = true;
     }

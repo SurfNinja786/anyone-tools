@@ -7,6 +7,9 @@ import {
   isActive,
   removeWatchdog,
   restartUnit,
+  foreignWatchdogUnits,
+  stopUnit,
+  tryRestartUnit,
   unitLastExit,
   watchdogServiceUnit,
   watchdogTimerUnit,
@@ -148,5 +151,23 @@ describe("unitLastExit", () => {
     expect(await unitLastExit(new FakeSys().onExec(() => ({ code: 124, stdout: "", stderr: "", timedOut: true })), "x")).toBeNull();
     expect(await unitLastExit(new FakeSys().onExec(() => ({ code: 1, stdout: "", stderr: "" })), "x")).toBeNull();
     expect(await unitLastExit(new FakeSys(), "x")).toBeNull();
+  });
+});
+
+describe("Phase 5b review helpers", () => {
+  test("foreignWatchdogUnits: only files without our header", async () => {
+    const sys = new FakeSys();
+    expect(await foreignWatchdogUnits(sys)).toEqual([]);
+    sys.seedFile(PATHS.watchdogService, watchdogServiceUnit()).seedFile(PATHS.watchdogTimer, "[Timer]\nOnCalendar=daily\n");
+    expect(await foreignWatchdogUnits(sys)).toEqual([PATHS.watchdogTimer]);
+  });
+  test("tryRestartUnit and stopUnit use systemctl with the change deadline", async () => {
+    const sys = new FakeSys();
+    await tryRestartUnit(sys, "anon@default");
+    await stopUnit(sys, "anon@default");
+    expect(sys.calls.map((c) => [c.cmd, ...c.args, c.opts?.timeoutMs])).toEqual([
+      ["systemctl", "try-restart", "anon@default", TIMEOUTS.systemctlChange],
+      ["systemctl", "stop", "anon@default", TIMEOUTS.systemctlChange],
+    ]);
   });
 });

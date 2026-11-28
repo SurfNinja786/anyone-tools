@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { PATHS, RUN_DIR } from "../paths";
-import { ExecError, run, type Sys, writeFileAtomic } from "../sys";
+import { ExecError, readTextIfExists, run, type Sys, writeFileAtomic } from "../sys";
 import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN } from "./timeouts";
 
 /** The real anon daemon. Plain anon.service is a oneshot wrapper that always reports active. */
@@ -128,4 +128,23 @@ export async function unitLastExit(sys: Sys, unit: string): Promise<{ result: st
   const status = props.get("ExecMainStatus");
   if (!result || !status || !/^\d+$/.test(status)) return null;
   return { result, status: Number(status) };
+}
+
+/** Watchdog unit files that exist but lack our header; uninstall never deletes those. */
+export async function foreignWatchdogUnits(sys: Sys): Promise<string[]> {
+  const out: string[] = [];
+  for (const path of [PATHS.watchdogService, PATHS.watchdogTimer]) {
+    const text = await readTextIfExists(sys, path);
+    if (text !== null && !text.startsWith("# Managed by anyone-host.")) out.push(path);
+  }
+  return out;
+}
+
+/** `systemctl try-restart`: restarts the unit only if it is running. */
+export async function tryRestartUnit(sys: Sys, unit: string): Promise<void> {
+  await run(sys, "systemctl", ["try-restart", unit], { timeoutMs: TIMEOUTS.systemctlChange });
+}
+
+export async function stopUnit(sys: Sys, unit: string): Promise<void> {
+  await run(sys, "systemctl", ["stop", unit], { timeoutMs: TIMEOUTS.systemctlChange });
 }
