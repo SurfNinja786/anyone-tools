@@ -1,3 +1,4 @@
+import { ed25519 } from "@noble/curves/ed25519";
 import { describe, expect, test } from "bun:test";
 import {
   addressFromPublicKey,
@@ -49,5 +50,17 @@ describe("address", () => {
     const onion = addressFromPublicKey(pk, "onion");
     expect(onion.slice(0, 51)).toBe(LIVE1.slice(0, 51)); // first 255 bits = pubkey only
     expect(onion.slice(0, 56)).not.toBe(LIVE1.slice(0, 56)); // checksum differs
+  });
+
+  test("an address whose key bytes are not a curve point is invalid", () => {
+    const outOfRange = new Uint8Array(32).fill(0xff); // y >= p
+    const offCurve = new Uint8Array(32);
+    offCurve[0] = 2; // y = 2 has no matching x on the curve
+    for (const bytes of [outOfRange, offCurve]) {
+      expect(() => ed25519.Point.fromHex(bytes)).toThrow();
+      const addr = addressFromPublicKey(bytes);
+      expect(isValidAddress(addr)).toBe(false);
+      expect(publicKeyFromAddress(addr)).toBeNull();
+    }
   });
 });

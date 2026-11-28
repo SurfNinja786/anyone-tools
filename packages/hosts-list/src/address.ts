@@ -1,3 +1,4 @@
+import { ed25519 } from "@noble/curves/ed25519";
 import { sha3_256 } from "@noble/hashes/sha3";
 import { concat, utf8 } from "./bytes";
 
@@ -46,7 +47,8 @@ export function addressFromPublicKey(publicKey: Uint8Array, tld = "anyone"): str
   return `${base32Encode(concat(publicKey, checksum(publicKey, tld), Uint8Array.of(VERSION)))}.${tld}`;
 }
 
-/** Returns the Ed25519 public key encoded in a v3 address, or null if the address is malformed. */
+/** Returns the Ed25519 public key encoded in a v3 address, or null if the address is malformed
+ * or the key is not a valid curve point. */
 export function publicKeyFromAddress(address: string, tld = "anyone"): Uint8Array | null {
   const suffix = `.${tld}`;
   if (!address.endsWith(suffix)) return null;
@@ -57,6 +59,11 @@ export function publicKeyFromAddress(address: string, tld = "anyone"): Uint8Arra
   const publicKey = raw.slice(0, 32);
   const expected = checksum(publicKey, tld);
   if (expected[0] !== raw[32] || expected[1] !== raw[33]) return null;
+  try {
+    ed25519.Point.fromHex(publicKey);
+  } catch {
+    return null;
+  }
   return publicKey;
 }
 
