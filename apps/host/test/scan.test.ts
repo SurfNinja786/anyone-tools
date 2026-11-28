@@ -87,6 +87,52 @@ describe("extractHtmlUrls", () => {
     ]);
   });
 
+  const EVIL = `<img src="https://evil.example/a.png">`;
+  test("an unterminated quote inside a comment or a raw-text element does not hide later tags", () => {
+    for (const hider of [
+      `<!-- <a title=" -->`,
+      `<script>var s = '<b title="';</script>`,
+      `<textarea><a title="</textarea>`,
+      `<STYLE>/* <a title=" */</sTyLe>`,
+      `<title>x <a title="</title >`,
+      `<xmp><a title="</xmp><iframe><a title="</iframe><noembed><a "</noembed><noframes><a "</noframes>`,
+    ]) {
+      expect({ hider, found: extractHtmlUrls(`${hider}${EVIL}`).resources }).toEqual({ hider, found: ["https://evil.example/a.png"] });
+    }
+  });
+
+  test("tags inside comments and raw-text elements are not tags; the raw-text start tag itself is", () => {
+    expect(extractHtmlUrls(`<!-- ${EVIL} -->`).resources).toEqual([]);
+    expect(extractHtmlUrls(`<script src="https://cdn.example/s.js">document.write('${EVIL}')</script>`).resources).toEqual([
+      "https://cdn.example/s.js",
+    ]);
+  });
+
+  test("comments end at -->, --!> or an abrupt <!--> / <!--->, as in browsers", () => {
+    expect(extractHtmlUrls(`<!-->${EVIL}-->`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(extractHtmlUrls(`<!--->${EVIL}-->`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(extractHtmlUrls(`<!-- x --!>${EVIL}-->`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(extractHtmlUrls(`<!-- never closed ${EVIL}`).resources).toEqual([]);
+  });
+
+  test("an unclosed raw-text element runs to the end of the file, quickly", () => {
+    const started = performance.now();
+    expect(extractHtmlUrls(`<script>${"<a title=\"x\" ".repeat(400_000)}${EVIL}`).resources).toEqual([]);
+    expect(extractHtmlUrls(`${"<!--".repeat(1_000_000)}`).resources).toEqual([]);
+    expect(extractHtmlUrls(`${"<!---->".repeat(500_000)}${EVIL}`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(extractHtmlUrls(`${"<script></script>".repeat(250_000)}${EVIL}`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  test("style content is still checked by the CSS and tracker scans of the whole page", async () => {
+    const sys = new FakeSys().seedFile("/s/index.html", `<style>@import "https://f.example/x.css"; .a{background:url(//c.example/b.png)}</style><script>gtag('js')</script>`);
+    expect((await scanSite(sys, "/s")).map((f) => `${f.kind} ${f.detail}`)).toEqual([
+      "tracker gtag()",
+      "external-resource https://f.example/x.css",
+      "external-resource //c.example/b.png",
+    ]);
+  });
+
   test("stays linear on pathological input and still finds a resource after it", () => {
     const html = `${'<a"x"'.repeat(1_000_000)}><img src="https://late.example/b.png">`;
     const started = performance.now();

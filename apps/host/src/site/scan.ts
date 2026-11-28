@@ -129,17 +129,51 @@ interface HtmlTag {
 const isSpace = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
 const isLetter = (c: string | undefined) => c !== undefined && /[a-zA-Z]/.test(c);
 
+/** Elements whose content is text, not markup: a browser finds no tags inside them until their end tag. */
+const RAW_TEXT = new Set(["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"]);
+
+/**
+ * indexOf for a needle searched from ever-increasing positions: remembers the last hit (and a miss,
+ * which stays a miss), so many searches over one string stay linear in total.
+ */
+function forwardFinder(html: string, needle: string): (from: number) => number {
+  let at = -2;
+  return (from) => {
+    if (at === -1 || at >= from) return at;
+    at = html.indexOf(needle, from);
+    return at;
+  };
+}
+
 /**
  * Start tags and their attributes, read the way a browser's tokenizer does, in one linear pass:
  * a ">" inside a quoted value does not end the tag, "/" separates attributes, and an unterminated
  * quoted value runs to the end of the file (a browser drops that tag and renders nothing after it).
+ * Comments (to "-->", "--!>", or an abrupt "<!-->" / "<!--->") and the content of raw-text
+ * elements (RAW_TEXT, up to their end tag) are skipped, as a browser skips them, so a stray quote
+ * in there hides nothing. An unclosed comment or raw-text element runs to the end of the file.
  * Hand-written rather than a regex: a quote-aware regex backtracks on input such as many '<a"x"'
  * and, past a few MB, JavaScriptCore silently returns no match, hiding later tags.
  */
 export function* htmlTags(html: string): Generator<HtmlTag> {
   const n = html.length;
+  const commentEnd = forwardFinder(html, "-->");
+  const commentBangEnd = forwardFinder(html, "--!>");
+  const endTags = new Map<string, RegExp>();
   let i = 0;
   while ((i = html.indexOf("<", i)) >= 0) {
+    if (html.startsWith("<!--", i)) {
+      const k = i + 4;
+      if (html[k] === ">") i = k + 1;
+      else if (html.startsWith("->", k)) i = k + 2;
+      else {
+        const a = commentEnd(k);
+        const b = commentBangEnd(k);
+        if (a < 0 && b < 0) return; // unclosed: the rest of the file is a comment
+        i = a >= 0 && (b < 0 || a < b) ? a + 3 : b + 4;
+      }
+      continue;
+    }
     let j = i + 1;
     if (!isLetter(html[j])) {
       i = j;
@@ -179,6 +213,14 @@ export function* htmlTags(html: string): Generator<HtmlTag> {
     }
     yield tag;
     i = j;
+    if (RAW_TEXT.has(tag.name)) {
+      let end = endTags.get(tag.name);
+      if (!end) endTags.set(tag.name, (end = new RegExp(`</${tag.name}(?=[\\t\\n\\f\\r />])`, "gi")));
+      end.lastIndex = i;
+      const m = end.exec(html);
+      if (!m) return; // unclosed: the rest of the file is its text
+      i = m.index;
+    }
   }
 }
 
