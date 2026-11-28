@@ -28,6 +28,12 @@ export interface HostState {
   lastCheck: WatchdogResult | null;
   /** True when setup turned off nginx's stock default site; uninstall turns it back on. */
   disabledDefaultSite: boolean;
+  /** Consecutive watchdog runs that ended as "network"; 0 after any other outcome but a streak-triggered repair. */
+  networkStreak: number;
+  /** When the watchdog last restarted anything (ms since the epoch). */
+  lastRestartAt: number | null;
+  /** How long after lastRestartAt the watchdog waits before restarting again; 0 = no wait. */
+  restartBackoffMs: number;
 }
 
 export class StateError extends Error {
@@ -38,6 +44,9 @@ export class StateError extends Error {
 }
 
 export const TOPIC_PATTERN = /^[a-z0-9]{24}$/;
+/** The first wait after a restart that did not fix the site; doubled after each further one. */
+export const RESTART_BACKOFF_INITIAL_MS = 30 * 60_000;
+export const RESTART_BACKOFF_MAX_MS = 4 * 3_600_000;
 const OUTCOMES: readonly WatchdogOutcome[] = ["up", "recovered", "down", "network"];
 
 export function defaultState(): HostState {
@@ -50,6 +59,9 @@ export function defaultState(): HostState {
     lastAlertAt: null,
     lastCheck: null,
     disabledDefaultSite: false,
+    networkStreak: 0,
+    lastRestartAt: null,
+    restartBackoffMs: 0,
   };
 }
 
@@ -107,6 +119,14 @@ export function validateState(v: unknown): HostState {
   }
   const disabledDefaultSite = v.disabledDefaultSite ?? false;
   if (typeof disabledDefaultSite !== "boolean") fail("disabledDefaultSite");
+  const networkStreak = v.networkStreak ?? 0;
+  if (!(Number.isInteger(networkStreak) && (networkStreak as number) >= 0 && (networkStreak as number) <= 1_000_000)) fail("networkStreak");
+  const lastRestartAt = v.lastRestartAt ?? null;
+  if (lastRestartAt !== null && !isTime(lastRestartAt)) fail("lastRestartAt");
+  const restartBackoffMs = v.restartBackoffMs ?? 0;
+  if (!(Number.isInteger(restartBackoffMs) && (restartBackoffMs as number) >= 0 && (restartBackoffMs as number) <= RESTART_BACKOFF_MAX_MS)) {
+    fail("restartBackoffMs");
+  }
 
   return {
     version: 1,
@@ -117,6 +137,9 @@ export function validateState(v: unknown): HostState {
     lastAlertAt: lastAlertAt as number | null,
     lastCheck,
     disabledDefaultSite,
+    networkStreak: networkStreak as number,
+    lastRestartAt: lastRestartAt as number | null,
+    restartBackoffMs: restartBackoffMs as number,
   };
 }
 

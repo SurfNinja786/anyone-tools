@@ -128,6 +128,9 @@ export interface Sys {
   now(): number;
 }
 
+/** After an exec deadline's SIGTERM, a child that is still running gets SIGKILL this much later. */
+export const DEFAULT_KILL_GRACE_MS = 5_000;
+
 /** How long withLock waits for a held lock before EBUSY, unless the caller passes `timeoutMs`. */
 export const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 

@@ -1,5 +1,8 @@
 import type { LogLevel } from "@anyone-tools/common";
-import type { AlertsConfig, WatchdogResult } from "./state";
+import { withHostLock } from "./locks";
+import { WATCHDOG_LOCK } from "./paths";
+import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type HostState, type WatchdogResult } from "./state";
+import type { Sys } from "./sys";
 import { ANON_UNIT } from "./system/systemd";
 import { TIMEOUTS } from "./system/timeouts";
 
@@ -8,8 +11,15 @@ export interface ProbeResult {
   detail: string;
 }
 
+/**
+ * "ok": the Anyone network works (a hosts list verified, or a signer answered at all).
+ * "network": no signer could be reached, while the local client looked healthy.
+ * "local": the local client is at fault (SOCKS port refused, or anon@default not active).
+ */
+export type NetworkVerdict = "ok" | "network" | "local";
+
 export interface NetworkCheck {
-  ok: boolean;
+  state: NetworkVerdict;
   detail: string;
 }
 
@@ -17,16 +27,28 @@ export const RECHECK_DELAY_MS = 2 * 60_000;
 export const ALERT_MIN_INTERVAL_MS = 6 * 3_600_000;
 /** Step 1 and the re-check: one fetch and one retry. */
 export const PROBE_ATTEMPTS = 2;
-/** Restarted in this order in step 3, each with its own systemctl deadline (in the worst-case sum). */
-export const RESTART_UNITS: readonly { unit: string; timeoutMs: number }[] = [
-  { unit: ANON_UNIT, timeoutMs: TIMEOUTS.restartUnit },
-  { unit: "nginx", timeoutMs: TIMEOUTS.nginxReload },
-];
+/**
+ * After this many "network" runs in a row (about an hour with the 10-minute timer), the next one
+ * is treated as a local-client fault: a stuck anon can look exactly like a network outage.
+ */
+export const NETWORK_STREAK_LIMIT = 6;
+
+export interface RestartUnit {
+  unit: string;
+  /** How logs and the recorded detail name it. */
+  label: string;
+  timeoutMs: number;
+}
+
+const ANON: RestartUnit = { unit: ANON_UNIT, label: "anon", timeoutMs: TIMEOUTS.restartUnit };
+const NGINX: RestartUnit = { unit: "nginx", label: "nginx", timeoutMs: TIMEOUTS.nginxReload };
+/** Restarted in this order when the site is down but the network is fine (in the worst-case sum). */
+export const RESTART_UNITS: readonly RestartUnit[] = [ANON, NGINX];
 
 export interface WatchdogDeps {
   /** One fetch of the site through SOCKS (60 s timeout), reading only the status line. */
   probe: () => Promise<ProbeResult>;
-  /** Can this machine fetch the Anyone hosts list? */
+  /** Is the Anyone network reachable, and is the local client healthy? Must not throw. */
   networkCheck: () => Promise<NetworkCheck>;
   /** `systemctl restart <unit>` with this deadline. A timeout must throw (run's ExecError does). */
   restart: (unit: string, timeoutMs: number) => Promise<void>;
@@ -36,84 +58,170 @@ export interface WatchdogDeps {
   alert: () => Promise<void>;
 }
 
+/** What a run reads from the state. */
+export type WatchdogState = Pick<HostState, "alerts" | "lastAlertAt" | "networkStreak" | "lastRestartAt" | "restartBackoffMs">;
+
+/** What a run hands back to be saved (with updateStateIfExists). */
 export interface WatchdogRun {
   result: WatchdogResult;
   lastAlertAt: number | null;
   alerted: boolean;
+  networkStreak: number;
+  lastRestartAt: number | null;
+  restartBackoffMs: number;
 }
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 async function probeOnce(deps: WatchdogDeps): Promise<ProbeResult> {
   try {
     return await deps.probe();
   } catch (e) {
-    return { up: false, detail: e instanceof Error ? e.message : String(e) };
+    return { up: false, detail: message(e) };
   }
 }
 
-/** Step 1's rule, also used after the restart: one fetch and one retry (PROBE_ATTEMPTS). */
+/** Step 1's rule, also used for the re-check: one fetch and one retry (PROBE_ATTEMPTS). */
 async function probeWithRetry(deps: WatchdogDeps): Promise<ProbeResult> {
   let r = await probeOnce(deps);
   for (let i = 1; i < PROBE_ATTEMPTS && !r.up; i++) r = await probeOnce(deps);
   return r;
 }
 
+/** True when `since` is in [0, window). A negative delta (the clock stepped back) never counts. */
+function within(now: number, at: number | null, windowMs: number): boolean {
+  if (at === null) return false;
+  const d = now - at;
+  return d >= 0 && d < windowMs;
+}
+
+const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
+
 /**
  * The spec's watchdog, once:
- * 1. fetch the site (one retry); up → record and stop.
- * 2. down → fetch the hosts list; that fails too → "network issue", no restart, no alert.
- * 3. restart anon@default and nginx, wait 2 minutes, fetch again (one retry).
- * 4. still down and alerts on → alert, at most once per 6 hours.
+ * 1. Fetch the site (one retry); up: record it and stop.
+ * 2. Down: check the network. "network" (signers unreachable, local client healthy): log it, no
+ *    restart, no alert; after NETWORK_STREAK_LIMIT such runs in a row, the next one is handled as
+ *    a local-client fault instead. "local" (SOCKS refused, anon@default not active): restart anon
+ *    only. "ok": restart anon@default and nginx.
+ * 3. Restart, unless the last restart was less than restartBackoffMs ago (30 min, doubled after
+ *    each restart that did not help, at most 4 h, reset once the site is up). Wait 2 minutes after
+ *    a restart, then fetch again (one retry). A skipped restart still gets the re-check.
+ * 4. Still down and alerts on: alert, at most once per 6 hours.
  */
-export async function runWatchdog(deps: WatchdogDeps, state: { alerts: AlertsConfig; lastAlertAt: number | null }): Promise<WatchdogRun> {
-  const done = (outcome: WatchdogResult["outcome"], detail: string, lastAlertAt = state.lastAlertAt, alerted = false): WatchdogRun => ({
+export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Promise<WatchdogRun> {
+  let lastAlertAt = state.lastAlertAt;
+  let alerted = false;
+  let networkStreak = state.networkStreak;
+  let lastRestartAt = state.lastRestartAt;
+  let restartBackoffMs = state.restartBackoffMs;
+  const done = (outcome: WatchdogResult["outcome"], detail: string): WatchdogRun => ({
     result: { at: deps.now(), outcome, detail: detail.slice(0, 2000) },
     lastAlertAt,
     alerted,
+    networkStreak,
+    lastRestartAt,
+    restartBackoffMs,
   });
 
   const first = await probeWithRetry(deps);
   if (first.up) {
     deps.log("info", `site up: ${first.detail}`);
+    networkStreak = 0;
+    restartBackoffMs = 0;
     return done("up", first.detail);
   }
 
   const network = await deps.networkCheck();
-  if (!network.ok) {
-    deps.log("warn", `network issue: the site is down (${first.detail}) and the hosts list is unreachable too (${network.detail}); not restarting`);
-    return done("network", `site down (${first.detail}); hosts list unreachable (${network.detail})`);
+  let units: readonly RestartUnit[];
+  if (network.state === "network") {
+    networkStreak = state.networkStreak + 1;
+    if (state.networkStreak < NETWORK_STREAK_LIMIT) {
+      deps.log("warn", `network issue: the site is down (${first.detail}) and the hosts list is unreachable too (${network.detail}); not restarting`);
+      return done("network", `site down (${first.detail}); hosts list unreachable (${network.detail})`);
+    }
+    deps.log(
+      "warn",
+      `the hosts list has been unreachable for ${networkStreak} runs in a row (${network.detail}); treating it as a local client fault and restarting anon`,
+    );
+    units = [ANON];
+  } else if (network.state === "local") {
+    networkStreak = 0;
+    deps.log("warn", `site down (${first.detail}) and the local anon client is at fault (${network.detail}); restarting anon`);
+    units = [ANON];
+  } else {
+    networkStreak = 0;
+    deps.log("warn", `site down (${first.detail}) but the network is fine; restarting ${describeUnits(RESTART_UNITS)}`);
+    units = RESTART_UNITS;
   }
 
-  deps.log("warn", `site down (${first.detail}) but the network is fine; restarting ${RESTART_UNITS.map((u) => u.unit).join(" and ")}`);
-  for (const { unit, timeoutMs } of RESTART_UNITS) {
-    try {
-      await deps.restart(unit, timeoutMs);
-    } catch (e) {
-      // A systemctl timeout arrives as ExecError "… timed out after N ms", so it is logged as such.
-      deps.log("error", `restarting ${unit} failed: ${e instanceof Error ? e.message : String(e)}`);
+  const restartAt = deps.now();
+  const skip = within(restartAt, state.lastRestartAt, state.restartBackoffMs);
+  if (skip) {
+    deps.log(
+      "info",
+      `not restarting: the last restart was ${minutes(restartAt - state.lastRestartAt!)} ago, and the wait between restarts is now ${minutes(state.restartBackoffMs)}`,
+    );
+  } else {
+    for (const { unit, timeoutMs } of units) {
+      try {
+        await deps.restart(unit, timeoutMs);
+      } catch (e) {
+        // A systemctl timeout arrives as ExecError "… timed out after N ms", so it is logged as such.
+        deps.log("error", `restarting ${unit} failed: ${message(e)}`);
+      }
     }
+    lastRestartAt = restartAt;
+    await deps.sleep(RECHECK_DELAY_MS);
   }
-  await deps.sleep(RECHECK_DELAY_MS);
 
   const second = await probeWithRetry(deps);
   if (second.up) {
-    deps.log("info", `site recovered after the restart: ${second.detail}`);
-    return done("recovered", `up after restarting anon and nginx: ${second.detail}`);
+    networkStreak = 0;
+    restartBackoffMs = 0;
+    const how = skip ? "up again without a restart" : `up after restarting ${describeUnits(units)}`;
+    deps.log("info", `site recovered: ${how}: ${second.detail}`);
+    return done("recovered", `${how}: ${second.detail}`);
   }
+  if (!skip) restartBackoffMs = state.restartBackoffMs === 0 ? RESTART_BACKOFF_INITIAL_MS : Math.min(2 * state.restartBackoffMs, RESTART_BACKOFF_MAX_MS);
 
-  const detail = `still down after restarting anon and nginx: ${second.detail}`;
+  const detail = skip ? `still down (restart skipped, backoff): ${second.detail}` : `still down after restarting ${describeUnits(units)}: ${second.detail}`;
   deps.log("error", `site ${detail}`);
   if (!state.alerts.enabled) return done("down", detail);
   const now = deps.now();
-  if (state.lastAlertAt !== null && now - state.lastAlertAt < ALERT_MIN_INTERVAL_MS) {
-    deps.log("info", `alert already sent at ${new Date(state.lastAlertAt).toISOString()}; at most one every 6 hours`);
+  if (within(now, state.lastAlertAt, ALERT_MIN_INTERVAL_MS)) {
+    deps.log("info", `alert already sent at ${new Date(state.lastAlertAt!).toISOString()}; at most one every 6 hours`);
     return done("down", detail);
   }
   try {
     await deps.alert();
     deps.log("warn", "down alert sent");
-    return done("down", detail, now, true);
+    lastAlertAt = now;
+    alerted = true;
   } catch (e) {
-    deps.log("warn", `ntfy unreachable (${e instanceof Error ? e.message : String(e)}); will retry on the next run`);
-    return done("down", detail);
+    deps.log("warn", `ntfy unreachable (${message(e)}); will retry on the next run`);
+  }
+  return done("down", detail);
+}
+
+function describeUnits(units: readonly RestartUnit[]): string {
+  return units.map((u) => u.label).join(" and ");
+}
+
+/**
+ * Runs `fn` holding WATCHDOG_LOCK, so two watchdog runs never overlap (a manual run and the timer,
+ * or a run that outlived TimeoutStartSec's kill). The lock is tried once: when another run holds
+ * it, this logs "another watchdog run is in progress" and returns null; the caller exits 0.
+ */
+export async function withWatchdogLock<T>(sys: Sys, log: (level: LogLevel, msg: string) => void, fn: () => Promise<T>): Promise<T | null> {
+  try {
+    return await withHostLock(sys, WATCHDOG_LOCK, fn, { timeoutMs: 0 });
+  } catch (e) {
+    const err = e as { code?: unknown; path?: unknown };
+    if (err?.code === "EBUSY" && err.path === WATCHDOG_LOCK) {
+      log("info", "another watchdog run is in progress");
+      return null;
+    }
+    throw e;
   }
 }

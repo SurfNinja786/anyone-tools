@@ -1,28 +1,46 @@
 import { describe, expect, test } from "bun:test";
 import type { LogLevel } from "@anyone-tools/common";
-import type { AlertsConfig } from "../src/state";
+import { STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
+import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type AlertsConfig } from "../src/state";
 import { ExecError } from "../src/sys";
 import { TIMEOUTS } from "../src/system/timeouts";
 import {
   ALERT_MIN_INTERVAL_MS,
+  NETWORK_STREAK_LIMIT,
   PROBE_ATTEMPTS,
   RECHECK_DELAY_MS,
   RESTART_UNITS,
   runWatchdog,
+  withWatchdogLock,
+  type NetworkVerdict,
   type ProbeResult,
   type WatchdogDeps,
+  type WatchdogState,
 } from "../src/watchdog";
+import { makeAnyoneNet } from "../src/wire";
+import { FakeSys } from "./helpers/fake-sys";
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const HOUR = 3_600_000;
+const MIN = 60_000;
 const ON: AlertsConfig = { enabled: true, server: "https://ntfy.sh", topic: "abcdefghijklmnopqrstuvwx" };
 const OFF: AlertsConfig = { ...ON, enabled: false };
 
-function world(opts: { probes: boolean[]; network?: boolean; alertFails?: boolean; restartFails?: boolean; restartTimesOut?: boolean }) {
+function st(over: Partial<WatchdogState> = {}): WatchdogState {
+  return { alerts: ON, lastAlertAt: null, networkStreak: 0, lastRestartAt: null, restartBackoffMs: 0, ...over };
+}
+
+function world(opts: {
+  probes: boolean[];
+  network?: NetworkVerdict;
+  alertFails?: boolean;
+  restartFails?: boolean;
+  restartTimesOut?: boolean;
+}) {
   const probes = [...opts.probes];
   const events: string[] = [];
-  const restartTimeouts: number[] = [];
   const logs: { level: LogLevel; msg: string }[] = [];
+  const restartTimeouts: number[] = [];
   let t = NOW;
   const deps: WatchdogDeps = {
     probe: async (): Promise<ProbeResult> => {
@@ -32,7 +50,8 @@ function world(opts: { probes: boolean[]; network?: boolean; alertFails?: boolea
     },
     networkCheck: async () => {
       events.push("network");
-      return { ok: opts.network ?? true, detail: opts.network === false ? "every signer unreachable" : "hosts list from signer" };
+      const state = opts.network ?? "ok";
+      return { state, detail: state === "network" ? "every signer unreachable" : state === "local" ? "anon@default is failed" : "hosts list from signer" };
     },
     restart: async (unit, timeoutMs) => {
       events.push(`restart:${unit}`);
@@ -56,10 +75,13 @@ function world(opts: { probes: boolean[]; network?: boolean; alertFails?: boolea
   return { deps, events, logs, restartTimeouts };
 }
 
-describe("runWatchdog", () => {
+const DOWN4 = [false, false, false, false];
+const BOTH = ["restart:anon@default", "restart:nginx"];
+
+describe("runWatchdog: the spec's four steps", () => {
   test("step 1: up on the first try, nothing else happens", async () => {
     const w = world({ probes: [true] });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: null });
+    const r = await runWatchdog(w.deps, st());
     expect(w.events).toEqual(["probe:up"]);
     expect(r.result).toEqual({ at: NOW, outcome: "up", detail: "HTTP 200 in 500 ms" });
     expect(r.alerted).toBe(false);
@@ -67,69 +89,48 @@ describe("runWatchdog", () => {
 
   test("step 1: one retry counts as up", async () => {
     const w = world({ probes: [false, true] });
-    expect((await runWatchdog(w.deps, { alerts: ON, lastAlertAt: null })).result.outcome).toBe("up");
+    expect((await runWatchdog(w.deps, st())).result.outcome).toBe("up");
     expect(w.events).toEqual(["probe:down", "probe:up"]);
   });
 
-  test("step 2: site down and hosts list unreachable means a network issue: no restart, no alert", async () => {
-    const w = world({ probes: [false, false], network: false });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: null });
+  test("step 2: site down and hosts list unreachable means a network issue: no restart, no alert, streak + 1", async () => {
+    const w = world({ probes: [false, false], network: "network" });
+    const r = await runWatchdog(w.deps, st({ networkStreak: 2 }));
     expect(w.events).toEqual(["probe:down", "probe:down", "network"]);
     expect(r.result.outcome).toBe("network");
+    expect(r.networkStreak).toBe(3);
     expect(w.logs.some((l) => l.level === "warn" && l.msg.includes("network issue"))).toBe(true);
   });
 
   test("step 3: restart anon@default and nginx, wait 2 minutes, recover", async () => {
     const w = world({ probes: [false, false, true] });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: null });
-    expect(w.events).toEqual(["probe:down", "probe:down", "network", "restart:anon@default", "restart:nginx", `sleep:${RECHECK_DELAY_MS}`, "probe:up"]);
+    const r = await runWatchdog(w.deps, st());
+    expect(w.events).toEqual(["probe:down", "probe:down", "network", ...BOTH, `sleep:${RECHECK_DELAY_MS}`, "probe:up"]);
     expect(RECHECK_DELAY_MS).toBe(120_000);
     expect(r.result).toEqual({ at: NOW + RECHECK_DELAY_MS, outcome: "recovered", detail: "up after restarting anon and nginx: HTTP 200 in 500 ms" });
+    expect(r).toMatchObject({ lastRestartAt: NOW, restartBackoffMs: 0, networkStreak: 0 });
   });
 
   test("a failed restart is logged and the check still runs", async () => {
     const w = world({ probes: [false, false, true], restartFails: true });
-    expect((await runWatchdog(w.deps, { alerts: OFF, lastAlertAt: null })).result.outcome).toBe("recovered");
+    expect((await runWatchdog(w.deps, st({ alerts: OFF }))).result.outcome).toBe("recovered");
     expect(w.logs.some((l) => l.level === "error" && l.msg.includes("Job for nginx.service failed"))).toBe(true);
   });
 
   test("step 4: still down with alerts off: no alert", async () => {
-    const w = world({ probes: [false, false, false, false] });
-    const r = await runWatchdog(w.deps, { alerts: OFF, lastAlertAt: null });
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st({ alerts: OFF }));
     expect(r.result.outcome).toBe("down");
     expect(w.events).not.toContain("alert");
     expect(r.lastAlertAt).toBeNull();
   });
 
   test("step 4: still down with alerts on: one alert, lastAlertAt is the check time", async () => {
-    const w = world({ probes: [false, false, false, false] });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: null });
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st());
     expect(w.events.filter((e) => e === "alert").length).toBe(1);
     expect(r.alerted).toBe(true);
     expect(r.lastAlertAt).toBe(NOW + RECHECK_DELAY_MS);
-  });
-
-  test("the cap: no second alert within 6 hours", async () => {
-    expect(ALERT_MIN_INTERVAL_MS).toBe(6 * HOUR);
-    const w = world({ probes: [false, false, false, false] });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: NOW - HOUR });
-    expect(w.events).not.toContain("alert");
-    expect(r.lastAlertAt).toBe(NOW - HOUR);
-    expect(w.logs.some((l) => l.msg.includes("alert already sent"))).toBe(true);
-  });
-
-  test("the cap: a new alert once 6 hours have passed", async () => {
-    const w = world({ probes: [false, false, false, false] });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: NOW + RECHECK_DELAY_MS - 6 * HOUR });
-    expect(r.alerted).toBe(true);
-  });
-
-  test("ntfy unreachable: logged, lastAlertAt unchanged so the next run retries", async () => {
-    const w = world({ probes: [false, false, false, false], alertFails: true });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: null });
-    expect(r.alerted).toBe(false);
-    expect(r.lastAlertAt).toBeNull();
-    expect(w.logs.some((l) => l.level === "warn" && l.msg.includes("ntfy unreachable") && l.msg.includes("ETIMEDOUT"))).toBe(true);
   });
 
   test("a probe that throws counts as down", async () => {
@@ -137,26 +138,216 @@ describe("runWatchdog", () => {
     w.deps.probe = async () => {
       throw new Error("boom");
     };
-    expect((await runWatchdog(w.deps, { alerts: OFF, lastAlertAt: null })).result.outcome).toBe("down");
+    expect((await runWatchdog(w.deps, st({ alerts: OFF }))).result.outcome).toBe("down");
   });
 
   test("restarts use their own deadlines: 120 s for anon@default, 90 s for nginx", async () => {
     expect(PROBE_ATTEMPTS).toBe(2);
     expect(RESTART_UNITS).toEqual([
-      { unit: "anon@default", timeoutMs: TIMEOUTS.restartUnit },
-      { unit: "nginx", timeoutMs: TIMEOUTS.nginxReload },
+      { unit: "anon@default", label: "anon", timeoutMs: TIMEOUTS.restartUnit },
+      { unit: "nginx", label: "nginx", timeoutMs: TIMEOUTS.nginxReload },
     ]);
     const w = world({ probes: [false, false, true] });
-    await runWatchdog(w.deps, { alerts: OFF, lastAlertAt: null });
+    await runWatchdog(w.deps, st({ alerts: OFF }));
     expect(w.restartTimeouts).toEqual([120_000, 90_000]);
   });
 
   test("a restart that times out counts as failed: logged as timed out, nginx still restarted, the result recorded", async () => {
-    const w = world({ probes: [false, false, false, false], restartTimesOut: true });
-    const r = await runWatchdog(w.deps, { alerts: ON, lastAlertAt: null });
+    const w = world({ probes: DOWN4, restartTimesOut: true });
+    const r = await runWatchdog(w.deps, st());
     expect(w.events).toContain("restart:nginx");
     expect(w.logs.some((l) => l.level === "error" && l.msg.includes("restarting anon@default failed") && l.msg.includes("timed out"))).toBe(true);
     expect(r.result.outcome).toBe("down");
     expect(r.alerted).toBe(true);
+  });
+});
+
+describe("the alert cap", () => {
+  test("no second alert within 6 hours", async () => {
+    expect(ALERT_MIN_INTERVAL_MS).toBe(6 * HOUR);
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st({ lastAlertAt: NOW - HOUR }));
+    expect(w.events).not.toContain("alert");
+    expect(r.lastAlertAt).toBe(NOW - HOUR);
+    expect(w.logs.some((l) => l.msg.includes("alert already sent"))).toBe(true);
+  });
+
+  test("a new alert once 6 hours have passed", async () => {
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st({ lastAlertAt: NOW + RECHECK_DELAY_MS - 6 * HOUR }));
+    expect(r.alerted).toBe(true);
+  });
+
+  test("a lastAlertAt in the future (the clock stepped back) does not block alerts", async () => {
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st({ lastAlertAt: NOW + 3 * HOUR }));
+    expect(r.alerted).toBe(true);
+    expect(r.lastAlertAt).toBe(NOW + RECHECK_DELAY_MS);
+  });
+
+  test("ntfy unreachable: logged, lastAlertAt unchanged so the next run retries", async () => {
+    const w = world({ probes: DOWN4, alertFails: true });
+    const r = await runWatchdog(w.deps, st());
+    expect(r.alerted).toBe(false);
+    expect(r.lastAlertAt).toBeNull();
+    expect(w.logs.some((l) => l.level === "warn" && l.msg.includes("ntfy unreachable") && l.msg.includes("ETIMEDOUT"))).toBe(true);
+  });
+});
+
+describe("local-client faults (B-I1)", () => {
+  test("a local fault restarts only anon@default, re-checks, and alerts when still down", async () => {
+    const w = world({ probes: DOWN4, network: "local" });
+    const r = await runWatchdog(w.deps, st({ networkStreak: 3 }));
+    expect(w.events).toEqual([
+      "probe:down",
+      "probe:down",
+      "network",
+      "restart:anon@default",
+      `sleep:${RECHECK_DELAY_MS}`,
+      "probe:down",
+      "probe:down",
+      "alert",
+    ]);
+    expect(r.result.outcome).toBe("down");
+    expect(r.result.detail).toContain("still down after restarting anon");
+    expect(r.networkStreak).toBe(0);
+    expect(w.logs.some((l) => l.level === "warn" && l.msg.includes("local") && l.msg.includes("anon@default is failed"))).toBe(true);
+  });
+
+  function wired(local: { socks: boolean; anon: string }) {
+    const w = world({ probes: DOWN4 });
+    const dialed: string[] = [];
+    const a = makeAnyoneNet(
+      (host) => {
+        dialed.push(host);
+        return Promise.reject(new Error("HostUnreachable"));
+      },
+      { local: { socksReachable: async () => local.socks, anonState: async () => local.anon } },
+    );
+    w.deps.networkCheck = () => a.networkCheck();
+    return { w, dialed };
+  }
+
+  test("SOCKS refused: anon is restarted (no hosts-list fetch is tried)", async () => {
+    const { w, dialed } = wired({ socks: false, anon: "active" });
+    const r = await runWatchdog(w.deps, st());
+    expect(w.events.filter((e) => e.startsWith("restart:"))).toEqual(["restart:anon@default"]);
+    expect(dialed).toEqual([]);
+    expect(r.alerted).toBe(true);
+  });
+
+  test("anon@default not active: anon is restarted", async () => {
+    const { w } = wired({ socks: true, anon: "failed" });
+    await runWatchdog(w.deps, st());
+    expect(w.events.filter((e) => e.startsWith("restart:"))).toEqual(["restart:anon@default"]);
+  });
+
+  test(`a streak of ${NETWORK_STREAK_LIMIT} network issues: the next one restarts anon and alerts`, async () => {
+    expect(NETWORK_STREAK_LIMIT).toBe(6);
+    const w = world({ probes: DOWN4, network: "network" });
+    const r = await runWatchdog(w.deps, st({ networkStreak: 6 }));
+    expect(w.events.filter((e) => e.startsWith("restart:"))).toEqual(["restart:anon@default"]);
+    expect(r.alerted).toBe(true);
+    expect(r.result.outcome).toBe("down");
+    expect(r.networkStreak).toBe(7); // still a network result: the next run repairs again (backoff and cap permitting)
+    expect(w.logs.some((l) => l.msg.includes("7 runs in a row"))).toBe(true);
+  });
+
+  test("a streak of 5: the sixth network issue is still just logged", async () => {
+    const w = world({ probes: [false, false], network: "network" });
+    const r = await runWatchdog(w.deps, st({ networkStreak: 5 }));
+    expect(r.result.outcome).toBe("network");
+    expect(r.networkStreak).toBe(6);
+    expect(w.events).not.toContain("restart:anon@default");
+  });
+
+  test("the streak resets when the site is up, and after a repair that worked", async () => {
+    expect((await runWatchdog(world({ probes: [true] }).deps, st({ networkStreak: 9 }))).networkStreak).toBe(0);
+    expect((await runWatchdog(world({ probes: [false, false, true], network: "network" }).deps, st({ networkStreak: 6 }))).networkStreak).toBe(0);
+  });
+});
+
+describe("restart backoff (B-I2)", () => {
+  test("within the backoff: no restart and no wait, but the re-check and the alert still run", async () => {
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st({ lastRestartAt: NOW - 10 * MIN, restartBackoffMs: RESTART_BACKOFF_INITIAL_MS }));
+    expect(w.events).toEqual(["probe:down", "probe:down", "network", "probe:down", "probe:down", "alert"]);
+    expect(r).toMatchObject({ alerted: true, lastRestartAt: NOW - 10 * MIN, restartBackoffMs: RESTART_BACKOFF_INITIAL_MS });
+    expect(w.logs.some((l) => l.msg.includes("not restarting"))).toBe(true);
+  });
+
+  test("the first restart that does not help starts the backoff at 30 minutes", async () => {
+    expect(RESTART_BACKOFF_INITIAL_MS).toBe(30 * MIN);
+    const r = await runWatchdog(world({ probes: DOWN4 }).deps, st());
+    expect(r).toMatchObject({ lastRestartAt: NOW, restartBackoffMs: 30 * MIN });
+  });
+
+  test("each further restart that does not help doubles it", async () => {
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st({ lastRestartAt: NOW - 31 * MIN, restartBackoffMs: 30 * MIN }));
+    expect(w.events).toEqual(expect.arrayContaining(BOTH));
+    expect(r).toMatchObject({ lastRestartAt: NOW, restartBackoffMs: 60 * MIN });
+  });
+
+  test("capped at 4 hours", async () => {
+    expect(RESTART_BACKOFF_MAX_MS).toBe(4 * HOUR);
+    const r = await runWatchdog(world({ probes: DOWN4 }).deps, st({ lastRestartAt: NOW - 5 * HOUR, restartBackoffMs: 3 * HOUR }));
+    expect(r.restartBackoffMs).toBe(4 * HOUR);
+    const r2 = await runWatchdog(world({ probes: DOWN4 }).deps, st({ lastRestartAt: NOW - 5 * HOUR, restartBackoffMs: 4 * HOUR }));
+    expect(r2.restartBackoffMs).toBe(4 * HOUR);
+  });
+
+  test("reset when the site is up, and when a restart fixed it", async () => {
+    const up = await runWatchdog(world({ probes: [true] }).deps, st({ lastRestartAt: NOW - HOUR, restartBackoffMs: 2 * HOUR }));
+    expect(up).toMatchObject({ restartBackoffMs: 0, lastRestartAt: NOW - HOUR });
+    const fixed = await runWatchdog(world({ probes: [false, false, true] }).deps, st({ lastRestartAt: NOW - 3 * HOUR, restartBackoffMs: 2 * HOUR }));
+    expect(fixed).toMatchObject({ restartBackoffMs: 0, lastRestartAt: NOW });
+  });
+
+  test("a site that comes back without a restart is recovered, and the backoff resets", async () => {
+    const w = world({ probes: [false, false, true] });
+    const r = await runWatchdog(w.deps, st({ lastRestartAt: NOW - MIN, restartBackoffMs: HOUR }));
+    expect(r.result.outcome).toBe("recovered");
+    expect(r.result.detail).toContain("without a restart");
+    expect(r.restartBackoffMs).toBe(0);
+  });
+
+  test("a lastRestartAt in the future (the clock stepped back) does not block the restart", async () => {
+    const w = world({ probes: DOWN4 });
+    const r = await runWatchdog(w.deps, st({ lastRestartAt: NOW + HOUR, restartBackoffMs: 4 * HOUR }));
+    expect(w.events).toEqual(expect.arrayContaining(BOTH));
+    expect(r.lastRestartAt).toBe(NOW);
+  });
+});
+
+describe("withWatchdogLock (M3)", () => {
+  test("runs the check holding WATCHDOG_LOCK, then releases it", async () => {
+    const sys = new FakeSys();
+    const logs: string[] = [];
+    let held = false;
+    const r = await withWatchdogLock(sys, (_l, m) => logs.push(m), async () => ((held = await sys.exists(WATCHDOG_LOCK)), 42));
+    expect(r).toBe(42);
+    expect(held).toBe(true);
+    expect(await sys.exists(WATCHDOG_LOCK)).toBe(false);
+    expect(logs).toEqual([]);
+  });
+
+  test("another run in progress: logged, returns null at once, the lock left alone", async () => {
+    const sys = new FakeSys().seedFile(WATCHDOG_LOCK, "123 456\n", 0o600);
+    const logs: string[] = [];
+    let ran = false;
+    const started = Date.now();
+    const r = await withWatchdogLock(sys, (_l, m) => logs.push(m), async () => ((ran = true), 1));
+    expect(r).toBeNull();
+    expect(ran).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(logs).toEqual(["another watchdog run is in progress"]);
+    expect(await sys.exists(WATCHDOG_LOCK)).toBe(true);
+  });
+
+  test("an EBUSY from another lock inside the run is not mistaken for a concurrent run", async () => {
+    const sys = new FakeSys();
+    const busy = Object.assign(new Error("busy"), { code: "EBUSY", path: STATE_LOCK });
+    await expect(withWatchdogLock(sys, () => {}, async () => Promise.reject(busy))).rejects.toBe(busy);
   });
 });

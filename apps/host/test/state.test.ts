@@ -16,6 +16,9 @@ function full(): HostState {
     lastAlertAt: 1_700_000_000_000,
     lastCheck: { at: 1_700_000_000_000, outcome: "up", detail: "HTTP 200 in 900 ms" },
     disabledDefaultSite: true,
+    networkStreak: 3,
+    lastRestartAt: 1_699_999_000_000,
+    restartBackoffMs: 3_600_000,
   };
 }
 
@@ -23,6 +26,15 @@ describe("validateState", () => {
   test("accepts the default and a full state", () => {
     expect(validateState(defaultState())).toEqual(defaultState());
     expect(validateState(full())).toEqual(full());
+  });
+
+  test("a state file from before the watchdog fields gets their defaults", () => {
+    const old: Record<string, unknown> = { ...full() };
+    delete old.networkStreak;
+    delete old.lastRestartAt;
+    delete old.restartBackoffMs;
+    expect(validateState(old)).toMatchObject({ networkStreak: 0, lastRestartAt: null, restartBackoffMs: 0 });
+    expect(defaultState()).toMatchObject({ networkStreak: 0, lastRestartAt: null, restartBackoffMs: 0 });
   });
 
   test("ignores unknown keys (written by a newer version)", () => {
@@ -50,6 +62,11 @@ describe("validateState", () => {
     ["unknown outcome", (s) => ((s.lastCheck as Record<string, unknown>).outcome = "great")],
     ["detail too long", (s) => ((s.lastCheck as Record<string, unknown>).detail = "x".repeat(2001))],
     ["disabledDefaultSite not boolean", (s) => (s.disabledDefaultSite = "yes")],
+    ["networkStreak negative", (s) => (s.networkStreak = -1)],
+    ["networkStreak not an integer", (s) => (s.networkStreak = 1.5)],
+    ["lastRestartAt not a time", (s) => (s.lastRestartAt = "yesterday")],
+    ["restartBackoffMs over 4 hours", (s) => (s.restartBackoffMs = 4 * 3_600_000 + 1)],
+    ["restartBackoffMs negative", (s) => (s.restartBackoffMs = -1)],
   ];
   for (const [name, mutate] of bad) {
     test(`rejects ${name}`, () => {

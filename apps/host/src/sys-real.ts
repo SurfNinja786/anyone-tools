@@ -2,7 +2,7 @@ import { constants, lstatSync, unlinkSync, type Stats } from "node:fs";
 import { lchown, link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { posix } from "node:path";
-import { DEFAULT_LOCK_TIMEOUT_MS, isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
+import { DEFAULT_KILL_GRACE_MS, DEFAULT_LOCK_TIMEOUT_MS, isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
 
 const { O_WRONLY, O_RDONLY, O_CREAT, O_TRUNC, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = constants;
 /** O_NONBLOCK so a FIFO planted at the path cannot hang us; it has no effect on regular files. */
@@ -295,8 +295,6 @@ async function mkdirExact(path: string, mode: number): Promise<void> {
 }
 
 const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
-/** After SIGTERM, a child that is still running gets SIGKILL this much later. */
-const DEFAULT_KILL_GRACE_MS = 5_000;
 /** A grandchild left running may hold the pipes open; we stop reading this long after exit. */
 const DEFAULT_DRAIN_GRACE_MS = 2_000;
 /** Cap on each of stdout and stderr; the rest is read and dropped so the child never blocks. */

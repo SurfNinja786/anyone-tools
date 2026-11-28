@@ -8,6 +8,9 @@ import {
   type Dial,
   type FetchedHostsList,
 } from "@anyone-tools/hosts-list";
+import type { Net } from "./net";
+import type { Sys } from "./sys";
+import { ANON_UNIT, isActive } from "./system/systemd";
 import type { NetworkCheck, ProbeResult } from "./watchdog";
 
 /** One site fetch (the spec's 60 s). */
@@ -18,29 +21,74 @@ export const SITE_TIMEOUT_MS = 60_000;
  */
 export const LIST_TIMEOUT_MS = 30_000;
 const LIST_MAX_BYTES = 2_000_000;
+/** anon's SOCKS port (the package defaults; anyone-host adds no SocksPort line). */
+export const SOCKS_HOST = "127.0.0.1";
+export const SOCKS_PORT = 9050;
+/** A local TCP connect: refused at once, or accepted within milliseconds. */
+export const SOCKS_CHECK_TIMEOUT_MS = 3_000;
+
+/** Checks of the local client that tell "anon is stuck" apart from "the network is down". */
+export interface LocalClientChecks {
+  /** Does anon's SOCKS port accept a TCP connection? */
+  socksReachable: () => Promise<boolean>;
+  /** `systemctl is-active anon@default`: "active", "failed", … or "unknown". */
+  anonState: () => Promise<string>;
+}
+
+/** The real checks: tcpReachable(127.0.0.1:9050, 3 s) and isActive(anon@default) (15 s). */
+export function localClientChecks(sys: Sys, net: Pick<Net, "tcpReachable">): LocalClientChecks {
+  return {
+    socksReachable: () => net.tcpReachable(SOCKS_HOST, SOCKS_PORT, SOCKS_CHECK_TIMEOUT_MS),
+    anonState: () => isActive(sys, ANON_UNIT),
+  };
+}
 
 /** The three things anyone-host asks of the Anyone network, all through anon's SOCKS port. */
 export interface AnyoneNet {
   probe(address: string): Promise<ProbeResult>;
   fetchList(): Promise<FetchedHostsList>;
+  /** Never throws: "local" (client at fault), "network" (no signer reachable) or "ok". */
   networkCheck(): Promise<NetworkCheck>;
 }
 
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 export function makeAnyoneNet(
   dial: Dial,
-  opts: { signers?: readonly string[]; now?: () => Date; log?: (level: LogLevel, msg: string) => void } = {},
+  opts: { local: LocalClientChecks; signers?: readonly string[]; now?: () => Date; log?: (level: LogLevel, msg: string) => void },
 ): AnyoneNet {
   const signers = opts.signers ?? LIVE_SIGNERS;
   const now = opts.now ?? (() => new Date());
   const log = opts.log ?? (() => {});
 
-  const fetchList = async (): Promise<FetchedHostsList> => {
+  /** `answered` sees the status of every signer that sent a status line. */
+  const fetchTracked = async (answered: (status: number) => void): Promise<FetchedHostsList> => {
     const list = await fetchVerifiedHostsList(
-      { get: (host, path) => httpGet(dial, host, path, { timeoutMs: LIST_TIMEOUT_MS, readBody: true, maxBodyBytes: LIST_MAX_BYTES }), now },
+      {
+        get: async (host, path) => {
+          const r = await httpGet(dial, host, path, { timeoutMs: LIST_TIMEOUT_MS, readBody: true, maxBodyBytes: LIST_MAX_BYTES });
+          answered(r.status);
+          return r;
+        },
+        now,
+      },
       signers,
     );
     for (const r of list.rejected) log("warn", `hosts list from ${r.signer} was rejected (${r.code}): ${r.message}`);
     return list;
+  };
+
+  /** A local fault, or null when SOCKS accepts connections and anon@default is active. */
+  const localFault = async (): Promise<string | null> => {
+    const socks = await opts.local.socksReachable().catch(() => false);
+    if (!socks) return `anon's SOCKS port ${SOCKS_HOST}:${SOCKS_PORT} refuses connections`;
+    let state: string;
+    try {
+      state = await opts.local.anonState();
+    } catch (e) {
+      return `${ANON_UNIT} is unknown (${message(e)})`;
+    }
+    return state === "active" ? null : `${ANON_UNIT} is ${state}`;
   };
 
   return {
@@ -49,22 +97,29 @@ export function makeAnyoneNet(
         const r = await httpGet(dial, address, "/", { timeoutMs: SITE_TIMEOUT_MS, readBody: false });
         return { up: r.status < 500, detail: `HTTP ${r.status} in ${r.ms} ms` };
       } catch (e) {
-        return { up: false, detail: e instanceof Error ? e.message : String(e) };
+        return { up: false, detail: message(e) };
       }
     },
-    fetchList,
+    fetchList: () => fetchTracked(() => {}),
     async networkCheck() {
+      const fault = await localFault();
+      if (fault) return { state: "local", detail: fault };
+      let answered: number | null = null;
       try {
-        const list = await fetchList();
-        return { ok: true, detail: `hosts list from ${list.signer}` };
+        const list = await fetchTracked((status) => {
+          answered ??= status;
+        });
+        return { state: "ok", detail: `hosts list from ${list.signer}` };
       } catch (e) {
         if (e instanceof HostsListError && e.code !== "fetch") {
           // A signer answered, so the network and the local client work; the list itself is bad.
           const level = TAMPER_CODES.includes(e.code) ? "warn" : "info";
           log(level, `hosts list rejected (${e.code}): ${e.message}`);
-          return { ok: true, detail: `signers reachable, but the list was rejected (${e.code})` };
+          return { state: "ok", detail: `signers reachable, but the list was rejected (${e.code})` };
         }
-        return { ok: false, detail: e instanceof Error ? e.message : String(e) };
+        // A status line from a signer proves the whole path (anon, circuits, the hidden service) works.
+        if (answered !== null) return { state: "ok", detail: `a signer answered (HTTP ${answered}), so the network works; its list was not usable` };
+        return { state: "network", detail: message(e) };
       }
     },
   };

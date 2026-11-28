@@ -51,3 +51,10 @@ export const STATE_LOCK = "/run/anyone-host/state.lock";
  * watchdog's short state update wait.
  */
 export const PUBLISH_LOCK = "/run/anyone-host/publish.lock";
+
+/**
+ * Held by a watchdog run for its whole length (taken with timeoutMs 0: a run that finds it held
+ * logs "another watchdog run is in progress" and exits 0). Setup and uninstall take it briefly so
+ * they never change anon, nginx or the state under a running check.
+ */
+export const WATCHDOG_LOCK = "/run/anyone-host/watchdog.lock";
