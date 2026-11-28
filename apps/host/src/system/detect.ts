@@ -83,7 +83,16 @@ export function compareVersions(a: Version4, b: Version4): number {
 export async function checkAnonVersion(sys: Sys): Promise<string> {
   const r = await sys.exec(PATHS.anonBin, ["--version"], { timeoutMs: TIMEOUTS.anonVersion });
   if (r.timedOut) throw new DetectError(`${PATHS.anonBin} --version timed out, so the anon version could not be checked.`);
-  if (r.code !== 0) throw new DetectError(`anon is not installed (${PATHS.anonBin} --version failed with exit ${r.code}).`);
+  if (r.code === 126) {
+    throw new DetectError(
+      `anon is installed but cannot be executed (${PATHS.anonBin} --version failed with exit 126). ` +
+        `Check its permissions, or run: apt-get install --reinstall anon`,
+    );
+  }
+  if (r.code === 127) throw new DetectError(`anon is not installed (${PATHS.anonBin} --version failed with exit 127).`);
+  if (r.code !== 0) {
+    throw new DetectError(`${PATHS.anonBin} --version failed with exit ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+  }
   const v = parseAnonVersion(r.stdout);
   if (!v) throw new DetectError(`could not read the anon version from: ${r.stdout.trim().slice(0, 200)}`);
   const text = v.join(".");

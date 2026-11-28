@@ -93,6 +93,19 @@ describe("anon version", () => {
   test("refuses 0.4.9.x with the .anon explanation", async () => {
     await expect(checkAnonVersion(withVersion("Anon version 0.4.9.11-live.\n"))).rejects.toThrow(/0\.4\.9\.11 is too old.*\.anon/);
   });
+  test("the full real output: a (git-…) suffix and the extra lines", async () => {
+    const out =
+      "Anon version 0.4.10.2-live (git-5f0c3b9a1d2e4f67).\n" +
+      "Anon is running on Linux with Libevent 2.1.12-stable, OpenSSL 3.0.13, Zlib 1.3, Liblzma 5.4.5, Libzstd 1.5.5 and Glibc 2.39 as libc.\n" +
+      "Anon compiled with GCC version 13.2.0\n";
+    expect(await checkAnonVersion(withVersion(out))).toBe("0.4.10.2");
+  });
+  test("exit 126: anon exists but cannot be executed", async () => {
+    const err = await checkAnonVersion(withVersion("", 126)).catch((e) => e);
+    expect(err).toBeInstanceOf(DetectError);
+    expect(err.message).toMatch(/cannot be executed/);
+    expect(err.message).not.toMatch(/not installed/);
+  });
   test("a missing anon binary", async () => {
     await expect(checkAnonVersion(withVersion("", 127))).rejects.toThrow(/not installed/);
   });
