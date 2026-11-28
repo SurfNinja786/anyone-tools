@@ -32,6 +32,8 @@ function st(over: Partial<WatchdogState> = {}): WatchdogState {
 
 function world(opts: {
   probes: boolean[];
+  /** The clock at the start of the run. Default NOW. */
+  at?: number;
   network?: NetworkVerdict;
   alertFails?: boolean;
   restartFails?: boolean;
@@ -41,7 +43,7 @@ function world(opts: {
   const events: string[] = [];
   const logs: { level: LogLevel; msg: string }[] = [];
   const restartTimeouts: number[] = [];
-  let t = NOW;
+  let t = opts.at ?? NOW;
   const deps: WatchdogDeps = {
     probe: async (): Promise<ProbeResult> => {
       const up = probes.shift() ?? false;
@@ -108,7 +110,7 @@ describe("runWatchdog: the spec's four steps", () => {
     expect(w.events).toEqual(["probe:down", "probe:down", "network", ...BOTH, `sleep:${RECHECK_DELAY_MS}`, "probe:up"]);
     expect(RECHECK_DELAY_MS).toBe(120_000);
     expect(r.result).toEqual({ at: NOW + RECHECK_DELAY_MS, outcome: "recovered", detail: "up after restarting anon and nginx: HTTP 200 in 500 ms" });
-    expect(r).toMatchObject({ lastRestartAt: NOW, restartBackoffMs: 0, networkStreak: 0 });
+    expect(r).toMatchObject({ lastRestartAt: NOW, restartBackoffMs: RESTART_BACKOFF_INITIAL_MS, networkStreak: 0 });
   });
 
   test("a failed restart is logged and the check still runs", async () => {
@@ -297,19 +299,68 @@ describe("restart backoff (B-I2)", () => {
     expect(r2.restartBackoffMs).toBe(4 * HOUR);
   });
 
-  test("reset when the site is up, and when a restart fixed it", async () => {
-    const up = await runWatchdog(world({ probes: [true] }).deps, st({ lastRestartAt: NOW - HOUR, restartBackoffMs: 2 * HOUR }));
-    expect(up).toMatchObject({ restartBackoffMs: 0, lastRestartAt: NOW - HOUR });
-    const fixed = await runWatchdog(world({ probes: [false, false, true] }).deps, st({ lastRestartAt: NOW - 3 * HOUR, restartBackoffMs: 2 * HOUR }));
-    expect(fixed).toMatchObject({ restartBackoffMs: 0, lastRestartAt: NOW });
+  test("up resets the backoff only once the site has stayed up for a whole window", async () => {
+    const inside = await runWatchdog(world({ probes: [true] }).deps, st({ lastRestartAt: NOW - HOUR, restartBackoffMs: 2 * HOUR }));
+    expect(inside).toMatchObject({ restartBackoffMs: 2 * HOUR, lastRestartAt: NOW - HOUR });
+    const after = await runWatchdog(world({ probes: [true] }).deps, st({ lastRestartAt: NOW - 31 * MIN, restartBackoffMs: 30 * MIN }));
+    expect(after).toMatchObject({ restartBackoffMs: 0, lastRestartAt: NOW - 31 * MIN });
   });
 
-  test("a site that comes back without a restart is recovered, and the backoff resets", async () => {
+  test("recovered after a real restart keeps at least the initial backoff (R1)", async () => {
+    const fixed = await runWatchdog(world({ probes: [false, false, true] }).deps, st({ lastRestartAt: NOW - 3 * HOUR, restartBackoffMs: 2 * HOUR }));
+    expect(fixed).toMatchObject({ restartBackoffMs: 2 * HOUR, lastRestartAt: NOW });
+    const first = await runWatchdog(world({ probes: [false, false, true] }).deps, st());
+    expect(first).toMatchObject({ restartBackoffMs: RESTART_BACKOFF_INITIAL_MS, lastRestartAt: NOW });
+  });
+
+  test("a site that comes back without a restart is recovered, and the backoff is kept (still inside its window)", async () => {
     const w = world({ probes: [false, false, true] });
     const r = await runWatchdog(w.deps, st({ lastRestartAt: NOW - MIN, restartBackoffMs: HOUR }));
     expect(r.result.outcome).toBe("recovered");
     expect(r.result.detail).toContain("without a restart");
-    expect(r.restartBackoffMs).toBe(0);
+    expect(r).toMatchObject({ restartBackoffMs: HOUR, lastRestartAt: NOW - MIN });
+  });
+
+  /** Feeds each run's result into the next, like the timer and the state file would. */
+  function carry(state: WatchdogState, r: Awaited<ReturnType<typeof runWatchdog>>): WatchdogState {
+    return { ...state, lastAlertAt: r.lastAlertAt, networkStreak: r.networkStreak, lastRestartAt: r.lastRestartAt, restartBackoffMs: r.restartBackoffMs };
+  }
+
+  test("flapping, R1: down, restart, recovered; 10 minutes later down again: no restart, but the re-check and the alert run", async () => {
+    const run1 = world({ probes: [false, false, true] });
+    const r1 = await runWatchdog(run1.deps, st());
+    expect(r1.result.outcome).toBe("recovered");
+    expect(run1.events).toEqual(expect.arrayContaining(BOTH));
+
+    const run2 = world({ probes: DOWN4, at: NOW + 10 * MIN });
+    const r2 = await runWatchdog(run2.deps, carry(st(), r1));
+    expect(run2.events).toEqual(["probe:down", "probe:down", "network", "probe:down", "probe:down", "alert"]);
+    expect(r2.result.outcome).toBe("down");
+    expect(r2.alerted).toBe(true);
+  });
+
+  test("alternating up and down runs restart at most once per backoff window", async () => {
+    let state = st({ alerts: OFF });
+    const restarts: number[] = [];
+    for (let i = 0; i < 24; i++) {
+      const at = NOW + i * 10 * MIN;
+      // Even runs: down, and back up only after a restart. Odd runs: up.
+      const w = world({ probes: i % 2 === 0 ? [false, false, false, false] : [true], at });
+      const deps = w.deps;
+      if (i % 2 === 0) {
+        let restarted = false;
+        const restart = deps.restart;
+        deps.restart = async (u, ms) => ((restarted = true), restart(u, ms));
+        const probe = deps.probe;
+        deps.probe = async () => (restarted ? { up: true, detail: "HTTP 200" } : probe());
+      }
+      const r = await runWatchdog(deps, state);
+      if (w.events.includes("restart:anon@default")) restarts.push(at);
+      state = carry(state, r);
+    }
+    expect(restarts.length).toBeGreaterThan(1);
+    for (let i = 1; i < restarts.length; i++) expect(restarts[i]! - restarts[i - 1]!).toBeGreaterThanOrEqual(RESTART_BACKOFF_INITIAL_MS);
+    expect(restarts.length).toBeLessThanOrEqual(24 * 10 * MIN / RESTART_BACKOFF_INITIAL_MS);
   });
 
   test("a lastRestartAt in the future (the clock stepped back) does not block the restart", async () => {

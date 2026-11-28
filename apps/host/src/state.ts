@@ -44,7 +44,7 @@ export class StateError extends Error {
 }
 
 export const TOPIC_PATTERN = /^[a-z0-9]{24}$/;
-/** The first wait after a restart that did not fix the site; doubled after each further one. */
+/** The wait after any restart; doubled after each restart that did not fix the site. */
 export const RESTART_BACKOFF_INITIAL_MS = 30 * 60_000;
 export const RESTART_BACKOFF_MAX_MS = 4 * 3_600_000;
 const OUTCOMES: readonly WatchdogOutcome[] = ["up", "recovered", "down", "network"];

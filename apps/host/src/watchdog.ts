@@ -95,6 +95,14 @@ function within(now: number, at: number | null, windowMs: number): boolean {
   return d >= 0 && d < windowMs;
 }
 
+/**
+ * True once a whole backoff window has passed since the last restart (or there was none), so an
+ * up result may reset the backoff. Inside the window the backoff stays: the site may be flapping.
+ */
+function stayedUp(now: number, state: WatchdogState): boolean {
+  return !within(now, state.lastRestartAt, state.restartBackoffMs);
+}
+
 const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
 
 /**
@@ -105,7 +113,8 @@ const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
  *    a local-client fault instead. "local" (SOCKS refused, anon@default not active): restart anon
  *    only. "ok": restart anon@default and nginx.
  * 3. Restart, unless the last restart was less than restartBackoffMs ago (30 min, doubled after
- *    each restart that did not help, at most 4 h, reset once the site is up). Wait 2 minutes after
+ *    each restart that did not help, at most 4 h; a restart that fixed the site keeps at least 30 min;
+ *    reset only once the site has stayed up for a whole window). Wait 2 minutes after
  *    a restart, then fetch again (one retry). A skipped restart still gets the re-check.
  * 4. Still down and alerts on: alert, at most once per 6 hours.
  */
@@ -128,7 +137,7 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
   if (first.up) {
     deps.log("info", `site up: ${first.detail}`);
     networkStreak = 0;
-    restartBackoffMs = 0;
+    restartBackoffMs = stayedUp(deps.now(), state) ? 0 : state.restartBackoffMs;
     return done("up", first.detail);
   }
 
@@ -178,7 +187,10 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
   const second = await probeWithRetry(deps);
   if (second.up) {
     networkStreak = 0;
-    restartBackoffMs = 0;
+    // A restart that "fixed" the site keeps at least the initial backoff, so a site that recovers
+    // after every restart and fails again by the next run is not restarted every 10 minutes.
+    if (skip) restartBackoffMs = stayedUp(deps.now(), state) ? 0 : state.restartBackoffMs;
+    else restartBackoffMs = Math.max(state.restartBackoffMs, RESTART_BACKOFF_INITIAL_MS);
     const how = skip ? "up again without a restart" : `up after restarting ${describeUnits(units)}`;
     deps.log("info", `site recovered: ${how}: ${second.detail}`);
     return done("recovered", `${how}: ${second.detail}`);
