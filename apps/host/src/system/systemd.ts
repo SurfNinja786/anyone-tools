@@ -25,10 +25,13 @@ ExecStart=${PATHS.binary} watchdog
 TimeoutStartSec=${WATCHDOG_TIMEOUT_START_MIN}min
 
 # Runs as root because it restarts anon@default and nginx. Everything else is locked down:
-# the file system is read-only except the state folder and the lock folder ${RUN_DIR}.
+# the file system is read-only except the state folder, the lock folder ${RUN_DIR}, and nginx's
+# log folder: the config check before a restart (nginx -t) opens nginx's log files for writing.
+# The "-" lets the unit start when that folder is missing.
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=${PATHS.stateDir}
+ReadWritePaths=-/var/log/nginx
 # ${RUN_DIR}, where the locks live. Preserve=yes: without it systemd would delete the folder,
 # and a running command's lock in it, every time the watchdog stops.
 RuntimeDirectory=${posix.basename(RUN_DIR)}

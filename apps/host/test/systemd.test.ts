@@ -28,6 +28,8 @@ describe("unit files", () => {
       "NoNewPrivileges=true",
       "ProtectSystem=strict",
       `ReadWritePaths=${PATHS.stateDir}`,
+      // Final review I1: nginx -t opens nginx's log files for writing; "-" ignores a missing folder.
+      "ReadWritePaths=-/var/log/nginx",
       "RuntimeDirectory=anyone-host",
       "RuntimeDirectoryMode=0700",
       "RuntimeDirectoryPreserve=yes",
