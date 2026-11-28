@@ -34,11 +34,24 @@ export interface Ctx {
   random: (n: number) => Uint8Array;
 }
 
-/** SUDO_UID as a uid (a non-negative integer up to 2^32 - 1), or null when unset or malformed. */
+/** SUDO_UID as a uid (a non-negative integer below 2^32 - 1), or null when unset or malformed. */
 export function parseSudoUid(raw: string | undefined): number | null {
   if (raw === undefined || !/^\d{1,10}$/.test(raw)) return null;
   const n = Number(raw);
-  return n <= 0xffffffff ? n : null;
+  return n <= 0xfffffffe ? n : null; // 0xffffffff is (uid_t)-1, "no user"
+}
+
+/**
+ * Waits until each stream has flushed what was written before (an empty write's callback runs
+ * after them), then exits. process.exit alone can cut off piped output, a crash report included.
+ */
+export async function flushThenExit(
+  streams: { write(chunk: string, cb: () => void): unknown }[],
+  exit: (code: number) => void,
+  code: number,
+): Promise<void> {
+  for (const s of streams) await new Promise<void>((r) => s.write("", () => r()));
+  exit(code);
 }
 
 export class RootError extends Error {

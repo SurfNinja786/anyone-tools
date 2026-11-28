@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { parseArgs, runCli } from "../src/cli";
 import { COMMANDS } from "../src/commands";
 import { updateCommand } from "../src/commands/update";
-import { parseSudoUid, type Ctx } from "../src/context";
+import { flushThenExit, parseSudoUid, type Ctx } from "../src/context";
 import { VERSION } from "../src/version";
 import { makeCtx } from "./helpers/ctx";
 
@@ -69,6 +69,8 @@ describe("parseSudoUid", () => {
   test("a non-negative integer, else null", () => {
     expect(parseSudoUid("1000")).toBe(1000);
     expect(parseSudoUid("0")).toBe(0);
+    expect(parseSudoUid("4294967294")).toBe(4294967294);
+    expect(parseSudoUid("4294967295")).toBeNull(); // (uid_t)-1, "no user"
     for (const bad of [undefined, "", "-1", "1e3", "12a", " 5", "99999999999"]) expect(parseSudoUid(bad)).toBeNull();
   });
 });
@@ -91,5 +93,19 @@ describe("main.ts (subprocess)", () => {
       expect(r.code).toBe(1);
       expect(r.err).toContain("needs root");
     }
+  });
+});
+
+describe("flushThenExit (B15)", () => {
+  test("exits only after every stream has flushed its pending writes", async () => {
+    const events: string[] = [];
+    const stream = (name: string) => ({
+      write: (_chunk: string, cb: () => void) => {
+        setTimeout(() => (events.push(`${name} flushed`), cb()), 5);
+        return false;
+      },
+    });
+    await flushThenExit([stream("stdout"), stream("stderr")], (code) => void events.push(`exit ${code}`), 3);
+    expect(events).toEqual(["stdout flushed", "stderr flushed", "exit 3"]);
   });
 });

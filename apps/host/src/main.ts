@@ -2,7 +2,7 @@ import { installCrashHandlers } from "@anyone-tools/common";
 import { socksDial } from "@anyone-tools/hosts-list";
 import { runCli } from "./cli";
 import { COMMANDS } from "./commands";
-import { makeLogger, parseSudoUid, terminalIO, type Ctx } from "./context";
+import { flushThenExit, makeLogger, parseSudoUid, terminalIO, type Ctx } from "./context";
 import { realNet } from "./net";
 import { realSys } from "./sys-real";
 import { SOCKS_HOST, SOCKS_PORT, hostAnyoneNet } from "./wire";
@@ -11,7 +11,8 @@ import { SOCKS_HOST, SOCKS_PORT, hostAnyoneNet } from "./wire";
 // `--version` is answered by runCli before any command (or Ctx member) is used.
 // Under systemd (the watchdog), JOURNAL_STREAM is set and lines carry journald priority markers.
 const log = makeLogger((line) => void process.stderr.write(`${line}\n`), process.env);
-installCrashHandlers(process, log, (code) => process.exit(code));
+const exitFlushed = (code: number) => flushThenExit([process.stdout, process.stderr], (c) => process.exit(c), code);
+installCrashHandlers(process, log, (code) => void exitFlushed(code));
 
 const sys = realSys;
 const net = realNet({ dial: socksDial({ host: SOCKS_HOST, port: SOCKS_PORT }) });
@@ -37,7 +38,4 @@ try {
 } finally {
   io.close();
 }
-// Flush both pipes before exiting: process.exit does not wait for pending writes.
-await new Promise<void>((r) => process.stdout.write("", () => r()));
-await new Promise<void>((r) => process.stderr.write("", () => r()));
-process.exit(code);
+await exitFlushed(code);
