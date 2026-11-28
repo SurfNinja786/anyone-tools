@@ -1,5 +1,5 @@
 import { constants, lstatSync, unlinkSync, type Stats } from "node:fs";
-import { chmod, lchown, link, lstat, mkdir, open, readdir, readFile, readlink, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { lchown, link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { posix } from "node:path";
 import { isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
 
@@ -17,24 +17,18 @@ const LOCK_UNWRITTEN_STALE_MS = 30_000;
 const errCode = (e: unknown): unknown => (e as { code?: unknown })?.code;
 
 /**
- * chmod without following a symlink: lstat refuses a link, then the mode is set through an
- * O_NOFOLLOW descriptor checked to be the same inode, so a swap after the lstat cannot redirect
- * it. Paths that cannot be opened for reading (a socket, no read permission as non-root) fall
- * back to a path chmod after the lstat check.
+ * chmod without following a symlink: lstat refuses a link (ELOOP) and anything but a regular file
+ * or a directory (EINVAL), so a FIFO or device node is never opened. The mode is then set only
+ * through an O_NOFOLLOW descriptor checked to be the same inode; there is no path fallback.
  */
 async function chmodNoFollow(path: string, mode: number): Promise<void> {
-  const before = await lstat(path);
+  const before = await lstat(path, { bigint: true });
   if (before.isSymbolicLink()) throw sysError("ELOOP", path, "refusing to chmod a symlink");
-  let fh;
+  if (!before.isFile() && !before.isDirectory()) throw sysError("EINVAL", path, "refusing to chmod a special file");
+  const fh = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
-    fh = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-  } catch (e) {
-    if (["EACCES", "EPERM", "ENXIO", "EOPNOTSUPP"].includes(errCode(e) as string)) return chmod(path, mode);
-    throw e;
-  }
-  try {
-    const now = await fh.stat();
-    if (now.ino !== before.ino || now.dev !== before.dev) throw sysError("EAGAIN", path, "path changed during chmod");
+    const now = await fh.stat({ bigint: true });
+    if (now.ino !== before.ino || now.dev !== before.dev) throw sysError("EINVAL", path, "path changed during chmod");
     await fh.chmod(mode);
   } finally {
     await fh.close();
@@ -43,10 +37,26 @@ async function chmodNoFollow(path: string, mode: number): Promise<void> {
 
 type Handle = Awaited<ReturnType<typeof open>>;
 
-/** Opens `path` O_NOFOLLOW for reading and requires a regular file. */
-async function openRegularNoFollow(path: string): Promise<{ fh: Handle; size: number }> {
+/** The real path `path` must have once opened, if it is under the resolved root `within`. */
+function expectedUnder(path: string, within: string): string | null {
+  const root = posix.resolve(within);
+  const rel = posix.relative(root, posix.resolve(path));
+  if (rel === "" || rel === ".." || rel.startsWith("../") || posix.isAbsolute(rel)) return null;
+  return posix.join(root, rel);
+}
+
+/**
+ * Opens `path` O_NOFOLLOW for reading and requires a regular file. With `within`, the opened
+ * descriptor's real path must be the expected one, or a parent was swapped: EXDEV.
+ */
+async function openRegularNoFollow(path: string, within?: string): Promise<{ fh: Handle; size: number }> {
+  const expected = within === undefined ? null : expectedUnder(path, within);
+  if (within !== undefined && expected === null) throw sysError("EXDEV", path, `not inside ${within}; changed during publish`);
   const fh = await open(path, READ_FLAGS); // ELOOP on a symlink
   try {
+    if (expected !== null && (await readlink(`/proc/self/fd/${fh.fd}`)) !== expected) {
+      throw sysError("EXDEV", path, "changed during publish (a folder became a link)");
+    }
     const s = await fh.stat();
     if (s.isDirectory()) throw sysError("EISDIR", path, "is a directory");
     if (!s.isFile()) throw sysError("EINVAL", path, "not a regular file");
@@ -57,8 +67,8 @@ async function openRegularNoFollow(path: string): Promise<{ fh: Handle; size: nu
   }
 }
 
-async function readFileNoFollow(path: string, maxBytes: number): Promise<Uint8Array> {
-  const { fh, size } = await openRegularNoFollow(path);
+async function readFileNoFollow(path: string, maxBytes: number, within?: string): Promise<Uint8Array> {
+  const { fh, size } = await openRegularNoFollow(path, within);
   try {
     if (size > maxBytes) throw sysError("EFBIG", path, `file is over ${maxBytes} bytes`);
     const parts: Uint8Array[] = [];
@@ -83,8 +93,8 @@ async function readFileNoFollow(path: string, maxBytes: number): Promise<Uint8Ar
   }
 }
 
-async function copyFileNoFollow(src: string, dst: string, mode: number): Promise<number> {
-  const { fh: from } = await openRegularNoFollow(src);
+async function copyFileNoFollow(src: string, dst: string, mode: number, opts: { within?: string } = {}): Promise<number> {
+  const { fh: from } = await openRegularNoFollow(src, opts.within);
   try {
     const to = await open(dst, CREATE_FLAGS, mode); // EEXIST for anything already there
     let total = 0;
@@ -421,8 +431,9 @@ const fsSys: Omit<Sys, "exec"> = {
     }
   },
 
-  readFileNoFollow: (path, { maxBytes }) => readFileNoFollow(path, maxBytes),
+  readFileNoFollow: (path, { maxBytes, within }) => readFileNoFollow(path, maxBytes, within),
   copyFileNoFollow,
+  realpath: (path) => realpath(path),
 
   async fsyncDir(path) {
     const fh = await open(path, O_RDONLY | O_DIRECTORY);

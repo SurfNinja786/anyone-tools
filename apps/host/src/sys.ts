@@ -64,15 +64,22 @@ export interface Sys {
   /**
    * Reads a regular file without following a symlink at `path` (ELOOP). A directory gives EISDIR,
    * any other non-regular file EINVAL, and more than `maxBytes` EFBIG. Use it for any file a
-   * non-root user could have planted or swapped (site folders, backups).
+   * non-root user could have planted or swapped (site folders, backups). See `within`.
    */
-  readFileNoFollow(path: string, opts: { maxBytes: number }): Promise<Uint8Array>;
+  readFileNoFollow(path: string, opts: { maxBytes: number; within?: string }): Promise<Uint8Array>;
   /**
    * Streams `src` (opened O_NOFOLLOW, checked to be a regular file: ELOOP, EISDIR, EINVAL) into a
    * NEW file `dst` (O_EXCL|O_NOFOLLOW: EEXIST if anything is there) with exactly `mode`, then
-   * fsyncs it. A failed copy removes `dst`. Returns the bytes copied.
+   * fsyncs it. A failed copy removes `dst`. Returns the bytes copied. `within` applies to `src`.
+   *
+   * `within` (both calls): an already-resolved root (from `realpath`, computed once by the caller).
+   * After opening, the descriptor's real path (/proc/self/fd) must be `within` joined with `path`'s
+   * part below `within`. Otherwise a parent directory was swapped for a symlink after the walk, or
+   * `path` is not under `within`: the handle is closed and EXDEV ("changed during publish") thrown.
    */
-  copyFileNoFollow(src: string, dst: string, mode: number): Promise<number>;
+  copyFileNoFollow(src: string, dst: string, mode: number, opts?: { within?: string }): Promise<number>;
+  /** Resolves every symlink in `path` (realpath(3)). ENOENT when anything along it is missing. */
+  realpath(path: string): Promise<string>;
   /** fsyncs a directory, so a rename or create inside it survives a power cut. ENOTDIR for a file. */
   fsyncDir(path: string): Promise<void>;
   /**
@@ -97,7 +104,10 @@ export interface Sys {
   rename(from: string, to: string): Promise<void>;
   /** A missing path is fine. A non-empty directory needs `recursive`. */
   rm(path: string, opts?: { recursive?: boolean }): Promise<void>;
-  /** Refuses a symlink with ELOOP. */
+  /**
+   * Refuses a symlink with ELOOP and anything but a regular file or a directory with EINVAL (from
+   * lstat, before opening). The mode is set through an O_NOFOLLOW descriptor of the same inode.
+   */
   chmod(path: string, mode: number): Promise<void>;
   /** lchown semantics: refuses a symlink with ELOOP and never changes a link's target. */
   chown(path: string, uid: number, gid: number): Promise<void>;

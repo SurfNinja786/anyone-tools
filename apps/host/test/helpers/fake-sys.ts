@@ -174,25 +174,39 @@ export class FakeSys implements Sys {
     } else this.nodes.set(key, { kind: "file", data: bytes, mode, uid: 0, gid: 0 });
   }
 
-  private regularNoFollow(path: string): Extract<Node, { kind: "file" }> {
-    const [, n] = this.lookup(path, false);
+  /** Like realSys: the resolved key must be `within` joined with the path's part below it. */
+  private checkWithin(path: string, key: string, within: string | undefined): void {
+    if (within === undefined) return;
+    const root = norm(within);
+    const rel = posix.relative(root, norm(path));
+    if (rel === "" || rel === ".." || rel.startsWith("../") || key !== posix.join(root, rel)) throw fsError("EXDEV", path);
+  }
+
+  private regularNoFollow(path: string, within?: string): Extract<Node, { kind: "file" }> {
+    const [key, n] = this.lookup(path, false);
     if (n.kind === "symlink") throw fsError("ELOOP", path);
     if (n.kind === "dir") throw fsError("EISDIR", path);
+    this.checkWithin(path, key, within);
     return n;
   }
 
-  async readFileNoFollow(path: string, opts: { maxBytes: number }): Promise<Uint8Array> {
-    const n = this.regularNoFollow(path);
+  async readFileNoFollow(path: string, opts: { maxBytes: number; within?: string }): Promise<Uint8Array> {
+    const n = this.regularNoFollow(path, opts.within);
     if (n.data.length > opts.maxBytes) throw fsError("EFBIG", path);
     return n.data.slice();
   }
 
-  async copyFileNoFollow(src: string, dst: string, mode: number): Promise<number> {
-    const n = this.regularNoFollow(src);
+  async copyFileNoFollow(src: string, dst: string, mode: number, opts: { within?: string } = {}): Promise<number> {
+    const n = this.regularNoFollow(src, opts.within);
     const key = this.target(dst);
     if (this.nodes.has(key)) throw fsError("EEXIST", dst);
     this.nodes.set(key, { kind: "file", data: n.data.slice(), mode, uid: 0, gid: 0 });
     return n.data.length;
+  }
+
+  async realpath(path: string): Promise<string> {
+    const [key] = this.lookup(path, true);
+    return key;
   }
 
   async fsyncDir(path: string): Promise<void> {

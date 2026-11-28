@@ -407,6 +407,55 @@ for (const impl of impls) {
       });
     });
 
+    describe("realpath and `within` (publish reads)", () => {
+      /** src/sub/f and src/a/b/c/deep inside, outside/f with the same name outside. */
+      async function tree(): Promise<string> {
+        await sys.mkdir(p("src/sub"), 0o755);
+        await sys.mkdir(p("src/a/b/c"), 0o755);
+        await sys.writeFile(p("src/sub/f"), "inside", 0o644);
+        await sys.writeFile(p("src/a/b/c/deep"), "deep", 0o644);
+        await sys.mkdir(p("outside"), 0o700);
+        await sys.writeFile(p("outside/f"), "secret", 0o600);
+        return sys.realpath(p("src"));
+      }
+      const text = (b: Uint8Array) => new TextDecoder().decode(b);
+
+      test("realpath resolves links in every component; a missing path gives ENOENT", async () => {
+        const root = await tree();
+        await sys.symlink("src", p("alias"));
+        await sys.symlink("../src/sub/f", p("outside/lf"));
+        expect(await sys.realpath(p("alias/sub"))).toBe(join(root, "sub"));
+        expect(await sys.realpath(p("outside/lf"))).toBe(join(root, "sub/f"));
+        await expect(sys.realpath(p("none"))).rejects.toMatchObject({ code: "ENOENT" });
+      });
+
+      test("nested files inside `within` read and copy normally", async () => {
+        const root = await tree();
+        expect(text(await sys.readFileNoFollow(join(root, "sub/f"), { maxBytes: 100, within: root }))).toBe("inside");
+        expect(text(await sys.readFileNoFollow(join(root, "a/b/c/deep"), { maxBytes: 100, within: root }))).toBe("deep");
+        expect(await sys.copyFileNoFollow(join(root, "a/b/c/deep"), p("copy"), 0o644, { within: root })).toBe(4);
+      });
+
+      for (const [kind, target] of [["absolute", "outside"], ["relative", "../outside"]] as const) {
+        test(`a parent swapped for an ${kind} symlink to an outside folder gives EXDEV`, async () => {
+          const root = await tree();
+          const file = join(root, "sub/f"); // as the walk listed it
+          await sys.rename(join(root, "sub"), join(root, "sub-old"));
+          await sys.symlink(kind === "absolute" ? p(target) : target, join(root, "sub"));
+          await expect(sys.readFileNoFollow(file, { maxBytes: 100, within: root })).rejects.toMatchObject({ code: "EXDEV" });
+          await expect(sys.copyFileNoFollow(file, p("copy"), 0o644, { within: root })).rejects.toMatchObject({ code: "EXDEV" });
+          expect(await sys.exists(p("copy"))).toBe(false);
+          expect(text(await sys.readFileNoFollow(file, { maxBytes: 100 }))).toBe("secret"); // what `within` prevents
+        });
+      }
+
+      test("a path that is not under `within` gives EXDEV", async () => {
+        const root = await tree();
+        await expect(sys.readFileNoFollow(p("outside/f"), { maxBytes: 100, within: root })).rejects.toMatchObject({ code: "EXDEV" });
+        await expect(sys.readFileNoFollow(join(root, "../outside/f"), { maxBytes: 100, within: root })).rejects.toMatchObject({ code: "EXDEV" });
+      });
+    });
+
     describe("withLock", () => {
       test("runs fn, returns its value, and removes the lock even when fn throws", async () => {
         expect(await sys.withLock(p("lock"), async () => (await sys.exists(p("lock"))) && "held")).toBe("held");

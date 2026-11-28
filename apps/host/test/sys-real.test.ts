@@ -85,6 +85,13 @@ describe("realSys", () => {
     }
   });
 
+  test("chmod refuses anything that is not a regular file or a directory, before opening it", async () => {
+    const fifo = join(dir, `fifo-${crypto.randomUUID()}`);
+    expect((await realSys.exec("mkfifo", ["-m", "600", fifo])).code).toBe(0);
+    await expect(realSys.chmod(fifo, 0o666)).rejects.toMatchObject({ code: "EINVAL" });
+    expect((await realSys.stat(fifo))?.mode).toBe(0o600);
+  });
+
   // File-system behaviour is pinned for realSys and FakeSys together in sys-contract.test.ts.
 
   test("now() is a timestamp", () => {
