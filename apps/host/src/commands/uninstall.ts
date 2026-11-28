@@ -5,8 +5,8 @@ import { withHostLock } from "../locks";
 import { PATHS, PUBLISH_LOCK, STATE_LOCK } from "../paths";
 import { releaseId } from "../site/publish";
 import { loadState, StateError, type HostState } from "../state";
-import { run } from "../sys";
-import { AnonrcError, unapplyAnonrc } from "../system/anonrc";
+import { ExecError, run } from "../sys";
+import { AnonrcError, unapplyAnonrc, VERIFY_ARGS } from "../system/anonrc";
 import { defaultSiteEnabled, foreignNginxSite, removeNginxSite } from "../system/nginx";
 import { ANON_UNIT, foreignWatchdogUnits, removeWatchdog, restartUnit, tryRestartUnit } from "../system/systemd";
 import { TIMEOUTS } from "../system/timeouts";
@@ -117,6 +117,16 @@ export const uninstallCommand: Command = async (ctx, args) => {
           await restartUnit(sys, ANON_UNIT);
           ctx.io.out(`Removed the hidden service from ${PATHS.anonrc}.`);
         } else if (stateLeft && !(await sys.exists(ANONRC_REJECTED_MARKER))) {
+          // Never restart anon onto a config it rejects (an earlier run may have been killed in this very check):
+          // that goes the AnonrcError way below (marker, warning, the backup kept).
+          if (await sys.exists(PATHS.anonBin)) {
+            try {
+              await run(sys, PATHS.anonBin, VERIFY_ARGS, { timeoutMs: TIMEOUTS.verifyConfig });
+            } catch (e) {
+              if (!(e instanceof ExecError)) throw e;
+              throw new AnonrcError(`anon reports a problem in ${PATHS.anonrc}: ${e.message}; anon was not restarted`);
+            }
+          }
           await tryRestartUnit(sys, ANON_UNIT).catch((e) => warn(`could not restart anon: ${describeError(e)}`));
         }
         await sys.rm(PATHS.anonrcBackup); // anonrc is back as the owner had it: a stale copy must never be restored

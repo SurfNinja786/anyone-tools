@@ -4,7 +4,7 @@ import { parseArgs } from "../src/cli";
 import { ANONRC_KEPT_BACKUP, uninstallCommand } from "../src/commands/uninstall";
 import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
 import { defaultState, saveState } from "../src/state";
-import { mergeAnonrc } from "../src/system/anonrc";
+import { mergeAnonrc, VERIFY_ARGS } from "../src/system/anonrc";
 import { nginxSiteConfig } from "../src/system/nginx";
 import { watchdogServiceUnit, watchdogTimerUnit } from "../src/system/systemd";
 import { TIMEOUTS } from "../src/system/timeouts";
@@ -206,8 +206,44 @@ describe("uninstall", () => {
     expect(await uninstallCommand(makeCtx({ sys: half }).ctx, parseArgs(["uninstall", "--yes"]))).toBe(0);
     await expectEverythingButKeysGone(half);
     // B6: the state folder was still there, so anon (maybe still serving the old block) and nginx are refreshed.
-    expect(half.commands()).toEqual(["systemctl try-restart anon@default", "nginx -t", "systemctl try-reload-or-restart nginx"]);
+    expect(half.commands()).toEqual([
+      [PATHS.anonBin, ...VERIFY_ARGS].join(" "), // never restart anon onto a config it rejects
+      "systemctl try-restart anon@default",
+      "nginx -t",
+      "systemctl try-reload-or-restart nginx",
+    ]);
     expect(half.calls.find((c) => c.args[0] === "try-restart")!.opts?.timeoutMs).toBe(TIMEOUTS.systemctlChange);
+  });
+
+  test("a re-run verifies anon's config before try-restart; a rejected config is marked, not restarted", async () => {
+    const sys = await installed();
+    // First run killed during unapply's verify: the block is already gone, anon was not restarted.
+    let reached!: () => void;
+    const hung = new Promise<void>((r) => (reached = r));
+    const exec = sys.exec.bind(sys);
+    sys.exec = (cmd, args, o) => {
+      if (cmd === PATHS.anonBin && args.includes("--verify-config")) {
+        sys.exec = exec;
+        reached();
+        return new Promise(() => {});
+      }
+      return exec(cmd, args, o);
+    };
+    void uninstallCommand(makeCtx({ sys }).ctx, parseArgs(["uninstall", "--yes"]));
+    await hung;
+    for (const l of [WATCHDOG_LOCK, STATE_LOCK, PUBLISH_LOCK]) sys.nodes.delete(l);
+    expect(sys.text(PATHS.anonrc)).toBe(USER_ANONRC);
+
+    sys.onExec((cmd, args) => (cmd === PATHS.anonBin && args.includes("--verify-config") ? { code: 1, stdout: "", stderr: "[warn] bad line" } : undefined));
+    sys.calls.length = 0;
+    const t = makeCtx({ sys });
+    expect(await uninstallCommand(t.ctx, parseArgs(["uninstall", "--yes"]))).toBe(1);
+    const verify = sys.calls.find((c) => c.cmd === PATHS.anonBin)!;
+    expect(verify.args).toEqual(VERIFY_ARGS);
+    expect(verify.opts?.timeoutMs).toBe(TIMEOUTS.verifyConfig);
+    expect(sys.commands().filter((c) => c.startsWith("systemctl") && c.includes("anon@default"))).toEqual([]);
+    expect(t.err.join("\n")).toContain("anon was not restarted");
+    expect(t.out.at(-1)).toStartWith("Done, with the warning above.");
   });
 
   test("B6: after an earlier run hit anon's rejection (marker), a re-run does not restart anon", async () => {
