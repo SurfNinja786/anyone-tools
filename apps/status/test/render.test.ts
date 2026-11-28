@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { escapeHtml, renderHtml, renderJson, writeAtomic, type PageModel } from "../src/render";
+import { escapeHtml, renderHtml, renderJson, sweepTempFiles, writeAtomic, type PageModel } from "../src/render";
 
 const model: PageModel = {
   generatedAt: Date.UTC(2026, 10, 27, 12, 0, 0),
@@ -127,5 +127,19 @@ describe("render", () => {
     await writeAtomic(dir, "status.json", "{}");
     expect(await readFile(join(dir, "status.json"), "utf8")).toBe("{}");
     expect(await readdir(dir)).toEqual(["status.json"]);
+  });
+
+  test("sweepTempFiles removes leftover .*.tmp files and keeps everything else", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "status-sweep-"));
+    const keep = ["status.json", "index.html", "notes.tmp", ".hidden"];
+    const junk = [".status.json.123.abc.tmp", ".index.html.9.x.tmp"];
+    for (const n of [...keep, ...junk]) await writeFile(join(dir, n), "x");
+    await mkdir(join(dir, ".dir.tmp"));
+    expect(await sweepTempFiles(dir)).toBe(2);
+    expect((await readdir(dir)).sort()).toEqual([...keep, ".dir.tmp"].sort());
+  });
+
+  test("sweepTempFiles on a missing dir is a no-op", async () => {
+    expect(await sweepTempFiles(join(tmpdir(), `status-missing-${crypto.randomUUID()}`))).toBe(0);
   });
 });

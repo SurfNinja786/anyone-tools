@@ -1,4 +1,4 @@
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DOMAIN_PATTERN } from "@anyone-tools/hosts-list";
 import type { SiteStats } from "./stats";
@@ -152,4 +152,23 @@ export async function writeAtomic(dir: string, name: string, content: string): P
     await rm(tmp, { force: true }).catch(() => {}); // keep the original error
     throw e;
   }
+}
+
+/** Removes temp files that writeAtomic left behind (e.g. after a crash). Returns how many were removed. */
+export async function sweepTempFiles(dir: string): Promise<number> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw e;
+  }
+  let removed = 0;
+  for (const e of entries) {
+    if (e.isFile() && /^\..+\.tmp$/.test(e.name)) {
+      await rm(join(dir, e.name), { force: true });
+      removed++;
+    }
+  }
+  return removed;
 }

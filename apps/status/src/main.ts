@@ -1,7 +1,7 @@
 import { fetchVerifiedHostsList, httpGet, socksDial, tcpReachable } from "@anyone-tools/hosts-list";
 import { loadConfig, msUntilNextMark } from "./config";
 import { StatusDb } from "./db";
-import { writeAtomic } from "./render";
+import { sweepTempFiles, writeAtomic } from "./render";
 import { runRound, type LogLevel } from "./round";
 
 const cfg = loadConfig();
@@ -28,10 +28,8 @@ const deps = {
   write: (name: string, content: string) => writeAtomic(cfg.outDir, name, content),
 };
 
-let stopping = false;
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.on(sig, () => {
-    stopping = true;
     log("info", `${sig} received; shutting down`);
     db.close();
     process.exit(0);
@@ -39,8 +37,10 @@ for (const sig of ["SIGTERM", "SIGINT"] as const) {
 }
 
 log("info", `anyone-status starting: socks ${cfg.socksHost}:${cfg.socksPort}, out ${cfg.outDir}`);
+const swept = await sweepTempFiles(cfg.outDir);
+if (swept) log("info", `removed ${swept} leftover temp file(s) from ${cfg.outDir}`);
 const once = process.argv.includes("--once");
-while (!stopping) {
+while (true) {
   try {
     await runRound(deps);
   } catch (e) {
