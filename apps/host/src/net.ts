@@ -16,6 +16,17 @@ export interface Net {
    */
   httpsGet(url: string, opts: { maxBytes: number; timeoutMs: number }): Promise<HttpsResponse>;
   /**
+   * Like httpsGet (same redirect checks and one deadline), but a 200 body is streamed to `sink`
+   * chunk by chunk instead of being held in memory. A body over `maxBytes` is aborted with a
+   * NetError (the sink never gets more than `maxBytes`). Any other status is returned without
+   * calling the sink. An error thrown by the sink is passed through unchanged.
+   */
+  httpsDownload(
+    url: string,
+    sink: (chunk: Uint8Array) => Promise<void>,
+    opts: { maxBytes: number; timeoutMs: number },
+  ): Promise<{ status: number; bytes: number }>;
+  /**
    * Returns the HTTP status. The response body is discarded; redirects are refused. The body is
    * at most MAX_POST_BODY_BYTES bytes. Every failure is a NetError.
    */
@@ -88,31 +99,82 @@ export async function readCapped(res: Response, maxBytes: number): Promise<Uint8
 
 type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
+/** Wraps an error thrown by a download sink, so the NetError mapping leaves it alone. */
+class SinkFailure {
+  constructor(readonly cause: unknown) {}
+}
+
+/**
+ * GETs `url`, following up to MAX_REDIRECTS redirects itself with requireHttps on every hop.
+ * Returns the final response (not a redirect) and its URL. `at.current` tracks the hop in
+ * progress for error messages.
+ */
+async function getFollowing(doFetch: FetchLike, url: string, signal: AbortSignal, at: { current: URL }): Promise<Response> {
+  for (let hop = 0; ; hop++) {
+    const res = await doFetch(at.current.href, { redirect: "manual", signal });
+    const location = res.headers.get("location");
+    if (!REDIRECT_STATUSES.has(res.status) || location === null) return res;
+    await res.body?.cancel();
+    if (hop >= MAX_REDIRECTS) throw new NetError(`too many redirects (more than ${MAX_REDIRECTS}) from ${url.slice(0, 200)}`);
+    let next: URL;
+    try {
+      next = new URL(location, at.current);
+    } catch {
+      throw new NetError(`bad redirect from ${at.current.host}: ${location.slice(0, 200)}`);
+    }
+    at.current = requireHttps(next);
+  }
+}
+
 export function realNet(opts: { dial: Dial; fetchImpl?: FetchLike }): Net {
   const doFetch: FetchLike = opts.fetchImpl ?? ((url, init) => fetch(url, init));
   return {
     async httpsGet(url, { maxBytes, timeoutMs }) {
-      let current = requireHttps(url);
+      const at = { current: requireHttps(url) };
       const signal = AbortSignal.timeout(timeoutMs); // one deadline for every hop and the body
       try {
-        for (let hop = 0; ; hop++) {
-          const res = await doFetch(current.href, { redirect: "manual", signal });
-          const location = res.headers.get("location");
-          if (!REDIRECT_STATUSES.has(res.status) || location === null) {
-            return { status: res.status, body: await readCapped(res, maxBytes) };
-          }
-          await res.body?.cancel();
-          if (hop >= MAX_REDIRECTS) throw new NetError(`too many redirects (more than ${MAX_REDIRECTS}) from ${url.slice(0, 200)}`);
-          let next: URL;
-          try {
-            next = new URL(location, current);
-          } catch {
-            throw new NetError(`bad redirect from ${current.host}: ${location.slice(0, 200)}`);
-          }
-          current = requireHttps(next);
-        }
+        const res = await getFollowing(doFetch, url, signal, at);
+        return { status: res.status, body: await readCapped(res, maxBytes) };
       } catch (e) {
-        throw asNetError(e, current, timeoutMs);
+        throw asNetError(e, at.current, timeoutMs);
+      }
+    },
+    async httpsDownload(url, sink, { maxBytes, timeoutMs }) {
+      const at = { current: requireHttps(url) };
+      const signal = AbortSignal.timeout(timeoutMs);
+      try {
+        const res = await getFollowing(doFetch, url, signal, at);
+        if (res.status !== 200) {
+          await res.body?.cancel();
+          return { status: res.status, bytes: 0 };
+        }
+        const declared = res.headers.get("content-length");
+        if (declared !== null && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
+          await res.body?.cancel();
+          throw new NetError(`response too large: ${declared} bytes (limit ${maxBytes})`);
+        }
+        if (!res.body) return { status: 200, bytes: 0 };
+        const reader = res.body.getReader();
+        let total = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > maxBytes) {
+            await reader.cancel();
+            throw new NetError(`response too large: over ${maxBytes} bytes`);
+          }
+          try {
+            await sink(value);
+          } catch (e) {
+            await reader.cancel().catch(() => {});
+            throw new SinkFailure(e);
+          }
+        }
+        return { status: 200, bytes: total };
+      } catch (e) {
+        if (e instanceof SinkFailure) throw e.cause;
+        throw asNetError(e, at.current, timeoutMs);
       }
     },
     async httpsPost(url, body, { headers, timeoutMs }) {

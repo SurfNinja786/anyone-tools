@@ -2,7 +2,7 @@ import { constants, lstatSync, unlinkSync, type Stats } from "node:fs";
 import { lchown, link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { posix } from "node:path";
-import { DEFAULT_KILL_GRACE_MS, DEFAULT_LOCK_TIMEOUT_MS, isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
+import { DEFAULT_KILL_GRACE_MS, DEFAULT_LOCK_TIMEOUT_MS, isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type FileWriter, type Sys } from "./sys";
 
 const { O_WRONLY, O_RDONLY, O_CREAT, O_TRUNC, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = constants;
 /** O_NONBLOCK so a FIFO planted at the path cannot hang us; it has no effect on regular files. */
@@ -464,6 +464,37 @@ const fsSys: Omit<Sys, "exec"> = {
   },
 
   readFileNoFollow: (path, { maxBytes, within }) => readFileNoFollow(path, maxBytes, within),
+
+  async createFile(path, mode): Promise<FileWriter> {
+    const fh = await open(path, CREATE_FLAGS, mode); // EEXIST for anything already there
+    let open_ = true;
+    const closeOnce = async () => {
+      if (open_) {
+        open_ = false;
+        await fh.close();
+      }
+    };
+    try {
+      await fh.chmod(mode); // the umask must not win
+    } catch (e) {
+      await closeOnce().catch(() => {});
+      await unlink(path).catch(() => {});
+      throw e;
+    }
+    return {
+      async write(chunk) {
+        for (let off = 0; off < chunk.length; ) off += (await fh.write(chunk, off, chunk.length - off, null)).bytesWritten;
+      },
+      async close() {
+        await fh.sync();
+        await closeOnce();
+      },
+      async abort() {
+        await closeOnce().catch(() => {});
+        await unlink(path).catch(() => {}); // we created it with O_EXCL, so it is ours
+      },
+    };
+  },
   copyFileNoFollow,
   realpath: (path) => realpath(path),
 

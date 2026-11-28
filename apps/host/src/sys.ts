@@ -29,6 +29,16 @@ export interface ExecOptions {
   timeoutMs?: number;
 }
 
+/** A file being written in chunks (Sys.createFile). */
+export interface FileWriter {
+  /** Appends the whole chunk. */
+  write(chunk: Uint8Array): Promise<void>;
+  /** fsyncs and closes. The file stays. */
+  close(): Promise<void>;
+  /** Closes (if open) and removes the file. Never throws. */
+  abort(): Promise<void>;
+}
+
 export interface FileInfo {
   type: "file" | "dir" | "symlink" | "other";
   size: number;
@@ -87,6 +97,11 @@ export interface Sys {
    * hard-linking a file they do not own and cannot read and write, such as /etc/shadow.
    */
   copyFileNoFollow(src: string, dst: string, mode: number, opts?: { within?: string; maxBytes?: number }): Promise<number>;
+  /**
+   * Creates a NEW file at `path` (O_EXCL|O_NOFOLLOW: EEXIST if anything is there, a symlink
+   * included) with exactly `mode`, for streaming a large download to disk. See FileWriter.
+   */
+  createFile(path: string, mode: number): Promise<FileWriter>;
   /** Resolves every symlink in `path` (realpath(3)). ENOENT when anything along it is missing. */
   realpath(path: string): Promise<string>;
   /** fsyncs a directory, so a rename or create inside it survives a power cut. ENOTDIR for a file. */

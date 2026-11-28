@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import { DEFAULT_LOCK_TIMEOUT_MS, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "../../src/sys";
+import { DEFAULT_LOCK_TIMEOUT_MS, sysError, type ExecOptions, type ExecResult, type FileInfo, type FileWriter, type Sys } from "../../src/sys";
 
 type Node =
   | { kind: "file"; data: Uint8Array; mode: number; uid: number; gid: number }
@@ -214,6 +214,25 @@ export class FakeSys implements Sys {
     const [, n] = this.lookup(path, true);
     if (n.kind !== "dir") throw fsError("ENOTDIR", path);
     this.syncedDirs.push(norm(path));
+  }
+
+  async createFile(path: string, mode: number): Promise<FileWriter> {
+    await this.writeFile(path, new Uint8Array(0), mode, { exclusive: true });
+    const key = this.resolve(path, false);
+    const node = this.nodes.get(key);
+    return {
+      write: async (chunk) => {
+        if (node?.kind !== "file" || this.nodes.get(key) !== node) throw fsError("EBADF", path);
+        const next = new Uint8Array(node.data.length + chunk.length);
+        next.set(node.data);
+        next.set(chunk, node.data.length);
+        node.data = next;
+      },
+      close: async () => {},
+      abort: async () => {
+        if (this.nodes.get(key) === node) this.nodes.delete(key);
+      },
+    };
   }
 
   /** Like realSys: an exclusive lock file holding a pid, polled every 5 ms (real time). Never stale. */

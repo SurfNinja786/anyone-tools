@@ -188,3 +188,71 @@ describe("realNet", () => {
     expect((seen?.headers as Record<string, string>).Title).toBe("t");
   });
 });
+
+describe("realNet httpsDownload", () => {
+  const chunked = (sizes: number[], headers: Record<string, string> = {}) => {
+    const parts = sizes.map((n, i) => new Uint8Array(n).fill(i + 1));
+    return new Response(
+      new ReadableStream({
+        pull(c) {
+          const next = parts.shift();
+          if (next) c.enqueue(next);
+          else c.close();
+        },
+      }),
+      { status: 200, headers },
+    );
+  };
+
+  test("streams every chunk to the sink and returns the byte count", async () => {
+    const net = realNet({ dial: noDial, fetchImpl: async () => chunked([3, 5]) });
+    const got: number[] = [];
+    const r = await net.httpsDownload("https://a.example/bin", async (c) => void got.push(...c), { maxBytes: 100, timeoutMs: 1000 });
+    expect(r).toEqual({ status: 200, bytes: 8 });
+    expect(got).toEqual([1, 1, 1, 2, 2, 2, 2, 2]);
+  });
+
+  test("a body that grows past maxBytes is aborted with a NetError; the sink never sees more than the cap", async () => {
+    const net = realNet({ dial: noDial, fetchImpl: async () => chunked([6, 6, 6]) });
+    let seen = 0;
+    const err = await net.httpsDownload("https://a.example/bin", async (c) => void (seen += c.length), { maxBytes: 10, timeoutMs: 1000 }).catch((e) => e);
+    expect(err).toBeInstanceOf(NetError);
+    expect(err.message).toMatch(/too large/);
+    expect(seen).toBeLessThanOrEqual(10);
+  });
+
+  test("a declared Content-Length over the cap is refused before the sink is called", async () => {
+    const net = realNet({ dial: noDial, fetchImpl: async () => chunked([1], { "Content-Length": "999" }) });
+    let called = false;
+    await expect(net.httpsDownload("https://a.example/bin", async () => void (called = true), { maxBytes: 10, timeoutMs: 1000 })).rejects.toThrow(/too large/);
+    expect(called).toBe(false);
+  });
+
+  test("follows redirects hop by hop and refuses one to plain http", async () => {
+    let n = 0;
+    const net = realNet({
+      dial: noDial,
+      fetchImpl: async (url) => {
+        n++;
+        if (url === "https://a.example/bin") return new Response(null, { status: 302, headers: { Location: "https://cdn.example/x" } });
+        if (url === "https://cdn.example/x") return new Response(null, { status: 302, headers: { Location: "http://cdn.example/y" } });
+        return chunked([1]);
+      },
+    });
+    await expect(net.httpsDownload("https://a.example/bin", async () => {}, { maxBytes: 10, timeoutMs: 1000 })).rejects.toThrow(/only HTTPS/);
+    expect(n).toBe(2);
+  });
+
+  test("a non-200 answer is returned without calling the sink", async () => {
+    const net = realNet({ dial: noDial, fetchImpl: async () => new Response("nope", { status: 404 }) });
+    let called = false;
+    expect(await net.httpsDownload("https://a.example/bin", async () => void (called = true), { maxBytes: 10, timeoutMs: 1000 })).toEqual({ status: 404, bytes: 0 });
+    expect(called).toBe(false);
+  });
+
+  test("a sink error is passed through as is, not turned into a NetError", async () => {
+    const net = realNet({ dial: noDial, fetchImpl: async () => chunked([3]) });
+    const boom = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    await expect(net.httpsDownload("https://a.example/bin", async () => Promise.reject(boom), { maxBytes: 10, timeoutMs: 1000 })).rejects.toBe(boom);
+  });
+});

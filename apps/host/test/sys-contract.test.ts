@@ -371,6 +371,37 @@ for (const impl of impls) {
       });
     });
 
+    describe("createFile", () => {
+      test("streams chunks into a new file with exactly `mode` under umask 077", async () => {
+        await withUmask(0o077, async () => {
+          const w = await sys.createFile(p("f"), 0o755);
+          await w.write(new TextEncoder().encode("ab"));
+          await w.write(new Uint8Array(70_000).fill(0x63));
+          await w.close();
+          expect(await sys.stat(p("f"))).toMatchObject({ type: "file", size: 70_002, mode: 0o755 });
+          expect((await readText(sys, p("f"))).slice(0, 3)).toBe("abc");
+        });
+      });
+
+      test("anything already there, a symlink included, is EEXIST and left alone", async () => {
+        await sys.writeFile(p("target"), "keep", 0o644);
+        await sys.writeFile(p("f"), "old", 0o644);
+        await sys.symlink(p("target"), p("l"));
+        await sys.symlink(p("missing"), p("dangling"));
+        for (const name of ["f", "l", "dangling"]) await expect(sys.createFile(p(name), 0o600)).rejects.toMatchObject({ code: "EEXIST" });
+        expect(await readText(sys, p("target"))).toBe("keep");
+        expect(await readText(sys, p("f"))).toBe("old");
+        expect(await sys.exists(p("missing"))).toBe(false);
+      });
+
+      test("abort removes the file", async () => {
+        const w = await sys.createFile(p("f"), 0o600);
+        await w.write(new Uint8Array([1, 2, 3]));
+        await w.abort();
+        expect(await sys.exists(p("f"))).toBe(false);
+      });
+    });
+
     describe("copyFileNoFollow", () => {
       test("copies bytes to a new file with exactly `mode` and returns the size", async () => {
         await withUmask(0o077, async () => {
