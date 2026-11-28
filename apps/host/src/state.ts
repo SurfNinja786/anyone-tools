@@ -1,4 +1,5 @@
 import { DOMAIN_PATTERN, isValidAddress } from "@anyone-tools/hosts-list";
+import { withHostLock } from "./locks";
 import { PATHS, STATE_LOCK } from "./paths";
 import { readTextIfExists, writeFileAtomic, type Sys } from "./sys";
 
@@ -175,7 +176,7 @@ export async function updateState(
   change: (state: HostState) => HostState | Promise<HostState>,
   path: string = PATHS.stateFile,
 ): Promise<HostState> {
-  return sys.withLock(STATE_LOCK, async () => {
+  return withHostLock(sys, STATE_LOCK, async () => {
     const next = await change(await loadState(sys, path));
     await saveState(sys, next, path);
     return next;

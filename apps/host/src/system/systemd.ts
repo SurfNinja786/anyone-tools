@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import { PATHS, STATE_LOCK } from "../paths";
+import { PATHS, RUN_DIR } from "../paths";
 import { ExecError, run, type Sys, writeFileAtomic } from "../sys";
 
 /** The real anon daemon. Plain anon.service is a oneshot wrapper that always reports active. */
@@ -20,10 +20,15 @@ ExecStart=${PATHS.binary} watchdog
 TimeoutStartSec=9min
 
 # Runs as root because it restarts anon@default and nginx. Everything else is locked down:
-# the file system is read-only except the state folder and /run, where the state lock lives.
+# the file system is read-only except the state folder and the lock folder ${RUN_DIR}.
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=${PATHS.stateDir} ${posix.dirname(STATE_LOCK)}
+ReadWritePaths=${PATHS.stateDir}
+# ${RUN_DIR}, where the locks live. Preserve=yes: without it systemd would delete the folder,
+# and a running command's lock in it, every time the watchdog stops.
+RuntimeDirectory=${posix.basename(RUN_DIR)}
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true

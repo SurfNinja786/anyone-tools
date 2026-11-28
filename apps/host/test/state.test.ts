@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
-import { PATHS, PUBLISH_LOCK, STATE_LOCK } from "../src/paths";
+import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK } from "../src/paths";
 import { defaultState, loadState, saveState, StateError, updateState, validateState, type HostState } from "../src/state";
 import { FakeSys } from "./helpers/fake-sys";
 
@@ -165,8 +165,16 @@ describe("loadState / saveState", () => {
     expect(await loadState(sys)).toMatchObject({ port: 9001, lastAlertAt: 5 });
   });
 
-  test("the publish and state locks are separate files in /run", () => {
-    expect(STATE_LOCK).toBe("/run/anyone-host.lock");
-    expect(PUBLISH_LOCK).toBe("/run/anyone-host.publish.lock");
+  test("the publish and state locks are separate files in the runtime directory", () => {
+    expect(RUN_DIR).toBe("/run/anyone-host");
+    expect(STATE_LOCK).toBe("/run/anyone-host/state.lock");
+    expect(PUBLISH_LOCK).toBe("/run/anyone-host/publish.lock");
+  });
+
+  test("updateState creates the runtime directory 0700 before taking the lock", async () => {
+    const sys = new FakeSys();
+    expect(await sys.exists(RUN_DIR)).toBe(false);
+    await updateState(sys, (s) => s);
+    expect((await sys.stat(RUN_DIR))?.mode).toBe(0o700);
   });
 });

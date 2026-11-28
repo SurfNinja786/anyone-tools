@@ -37,7 +37,7 @@ export class FakeSys implements Sys {
   constructor(opts: { now?: number } = {}) {
     this.clock = opts.now ?? Date.UTC(2026, 10, 28, 12, 0, 0);
     this.nodes.set("/", { kind: "dir", mode: 0o755, uid: 0, gid: 0 });
-    this.nodes.set("/run", { kind: "dir", mode: 0o755, uid: 0, gid: 0 }); // STATE_LOCK lives here, as on any systemd host
+    this.nodes.set("/run", { kind: "dir", mode: 0o755, uid: 0, gid: 0 }); // as on any systemd host; RUN_DIR (/run/anyone-host) is not pre-created
   }
 
   // ---- test helpers ----

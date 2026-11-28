@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { posix } from "node:path";
-import { PATHS, STATE_LOCK } from "../src/paths";
+import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK } from "../src/paths";
 import {
   ANON_UNIT,
   installWatchdog,
@@ -22,7 +22,10 @@ describe("unit files", () => {
       "TimeoutStartSec=9min",
       "NoNewPrivileges=true",
       "ProtectSystem=strict",
-      `ReadWritePaths=${PATHS.stateDir} ${posix.dirname(STATE_LOCK)}`,
+      `ReadWritePaths=${PATHS.stateDir}`,
+      "RuntimeDirectory=anyone-host",
+      "RuntimeDirectoryMode=0700",
+      "RuntimeDirectoryPreserve=yes",
       "ProtectHome=true",
       "PrivateTmp=true",
       "PrivateDevices=true",
@@ -32,9 +35,12 @@ describe("unit files", () => {
     }
     expect(u).not.toContain("[Install]"); // the timer starts it
   });
-  test("the binary is called by its absolute path and the state lock's folder is writable", () => {
+  test("the binary is called by its absolute path; the locks live in the unit's runtime directory", () => {
     expect(PATHS.binary).toBe("/usr/local/bin/anyone-host");
-    expect(posix.dirname(STATE_LOCK)).toBe("/run"); // ProtectSystem=strict would make it read-only
+    expect(posix.dirname(STATE_LOCK)).toBe(RUN_DIR);
+    expect(posix.dirname(PUBLISH_LOCK)).toBe(RUN_DIR);
+    expect(RUN_DIR).toBe("/run/anyone-host"); // RuntimeDirectory=anyone-host
+    expect(watchdogServiceUnit()).not.toMatch(/ReadWritePaths=.*\/run/);
   });
   test("the timer runs every 10 minutes", () => {
     const t = watchdogTimerUnit();

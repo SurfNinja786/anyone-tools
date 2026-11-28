@@ -28,15 +28,23 @@ export const PATHS = {
 } as const;
 
 /**
- * Held (sys.withLock) around every read-modify-write of the state file, so the watchdog and a
- * command never overwrite each other. Keep it short: never hold it across a prompt, a sleep or a
- * long step. In /run: root-only, and cleared at boot.
+ * Root-only (0700) runtime directory for the lock files; tmpfs, cleared at boot. Every lock is
+ * taken through withHostLock (locks.ts), which creates it first. The watchdog unit gets it as
+ * RuntimeDirectory= with RuntimeDirectoryPreserve=yes, so its sandbox can write here and systemd
+ * never deletes it (and a command's live lock) when the watchdog stops.
  */
-export const STATE_LOCK = "/run/anyone-host.lock";
+export const RUN_DIR = "/run/anyone-host";
+
+/**
+ * Held (withHostLock) around every read-modify-write of the state file, so the watchdog and a
+ * command never overwrite each other. Keep it short: never hold it across a prompt, a sleep or a
+ * long step.
+ */
+export const STATE_LOCK = "/run/anyone-host/state.lock";
 
 /**
  * Held only around a publish's copy and `current` swap, so two publishes (or a publish and an
  * uninstall) never interleave. Separate from STATE_LOCK so a long publish never makes the
  * watchdog's short state update wait.
  */
-export const PUBLISH_LOCK = "/run/anyone-host.publish.lock";
+export const PUBLISH_LOCK = "/run/anyone-host/publish.lock";
