@@ -27,6 +27,12 @@ export const SOCKS_PORT = 9050;
 /** A local TCP connect: refused at once, or accepted within milliseconds. */
 export const SOCKS_CHECK_TIMEOUT_MS = 3_000;
 
+/**
+ * isActive answers that are not a fault: "activating" (starting, or rebuilding circuits after a
+ * restart) and "reloading" (a HUP in progress). The hosts-list check decides those runs.
+ */
+const HEALTHY_ANON_STATES = new Set(["active", "activating", "reloading"]);
+
 /** Checks of the local client that tell "anon is stuck" apart from "the network is down". */
 export interface LocalClientChecks {
   /** Does anon's SOCKS port accept a TCP connection? */
@@ -78,7 +84,7 @@ export function makeAnyoneNet(
     return list;
   };
 
-  /** A local fault, or null when SOCKS accepts connections and anon@default is active. */
+  /** A local fault, or null when SOCKS accepts connections and anon@default is active (or activating, reloading). */
   const localFault = async (): Promise<string | null> => {
     const socks = await opts.local.socksReachable().catch(() => false);
     if (!socks) return `anon's SOCKS port ${SOCKS_HOST}:${SOCKS_PORT} refuses connections`;
@@ -88,7 +94,7 @@ export function makeAnyoneNet(
     } catch (e) {
       return `${ANON_UNIT} is unknown (${message(e)})`;
     }
-    return state === "active" ? null : `${ANON_UNIT} is ${state}`;
+    return HEALTHY_ANON_STATES.has(state) ? null : `${ANON_UNIT} is ${state}`;
   };
 
   return {

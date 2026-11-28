@@ -149,10 +149,22 @@ describe("local-client faults", () => {
     expect(r).toEqual({ state: "local", detail: "anon's SOCKS port 127.0.0.1:9050 refuses connections" });
     expect(dialed).toBe(0);
   });
-  test("anon@default not active: a local fault", async () => {
-    const r = await anyone(direct, { socksReachable: async () => true, anonState: async () => "activating" }).a.networkCheck();
-    expect(r).toEqual({ state: "local", detail: "anon@default is activating" });
+  test("anon@default failed or inactive: a local fault", async () => {
+    for (const state of ["failed", "inactive", "unknown"]) {
+      const r = await anyone(direct, { socksReachable: async () => true, anonState: async () => state }).a.networkCheck();
+      expect(r).toEqual({ state: "local", detail: `anon@default is ${state}` });
+    }
   });
+  for (const state of ["activating", "reloading"]) {
+    test(`anon@default ${state}: not a fault; the hosts-list check decides`, async () => {
+      listBody = doc.text;
+      listStatus = 200;
+      const ok = await anyone(direct, { socksReachable: async () => true, anonState: async () => state }).a.networkCheck();
+      expect(ok.state).toBe("ok");
+      const down = await anyone(broken, { socksReachable: async () => true, anonState: async () => state }).a.networkCheck();
+      expect(down.state).toBe("network");
+    });
+  }
   test("a check that throws counts as a local fault", async () => {
     const r = await anyone(direct, {
       socksReachable: async () => true,
