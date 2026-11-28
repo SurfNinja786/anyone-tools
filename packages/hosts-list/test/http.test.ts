@@ -114,6 +114,19 @@ describe("httpGet", () => {
     expect(performance.now() - t0).toBeLessThan(500);
   });
 
+  test("an already-destroyed socket rejects fast", async () => {
+    const destroyed: Dial = async () => {
+      const sock = new Duplex({ read() {}, write: (_c, _e, cb) => cb() }) as unknown as net.Socket;
+      sock.destroy();
+      return sock;
+    };
+    const t0 = performance.now();
+    await expect(httpGet(destroyed, "x.anyone", "/", { timeoutMs: 2000, readBody: false })).rejects.toThrow(
+      /connection closed before status line/,
+    );
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+
   test("dial failure rejects", async () => {
     const failing: Dial = () => Promise.reject(new Error("socks refused"));
     await expect(httpGet(failing, "x.anyone", "/", { timeoutMs: 500, readBody: false })).rejects.toThrow(/socks refused/);

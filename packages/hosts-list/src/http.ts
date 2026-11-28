@@ -233,7 +233,7 @@ export async function httpGet(dial: Dial, host: string, path: string, opts: Http
     socket.on("error", (e) => finish(e));
     dialed.release();
     if (dialed.early) return finish(dialed.early);
-    if (dialed.closed) return fail("connection closed before status line");
+    if (dialed.closed || socket.destroyed) return fail("connection closed before status line");
 
     socket.write(
       `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\nConnection: close\r\n\r\n`,
