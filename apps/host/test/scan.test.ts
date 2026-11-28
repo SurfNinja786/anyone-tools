@@ -103,6 +103,32 @@ describe("extractHtmlUrls", () => {
     }
   });
 
+  test("inside <svg> and <math>, style, title, script and textarea are markup, not raw text", () => {
+    for (const html of [
+      `<svg><style>${EVIL}</style></svg>`,
+      `<svg><title>${EVIL}</title></svg>`,
+      `<math><style>${EVIL}</style></math>`,
+      `<SVG viewBox="0 0 1 1"><g><script>${EVIL}</script></g></SVG>`,
+      `<svg><svg></svg><textarea>${EVIL}</textarea></svg>`, // nested: still foreign after the inner </svg>
+      `<svg a=b/><style>${EVIL}</style>`, // "b/" is the value: not self-closing
+      `<svg><style>${EVIL}`, // never closed: keep scanning
+    ]) {
+      expect({ html, found: extractHtmlUrls(html).resources }).toEqual({ html, found: ["https://evil.example/a.png"] });
+    }
+  });
+
+  test("a self-closing <svg/>, or a stray </svg>, leaves normal raw-text skipping on", () => {
+    expect(extractHtmlUrls(`<svg/><style><a title="</style>${EVIL}`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(extractHtmlUrls(`<svg/><style>${EVIL}</style>`).resources).toEqual([]);
+    expect(extractHtmlUrls(`</svg></math><style>${EVIL}</style>`).resources).toEqual([]);
+    expect(extractHtmlUrls(`<svg></svg ><title>${EVIL}</title>`).resources).toEqual([]);
+  });
+
+  test("comments are still skipped inside foreign content", () => {
+    expect(extractHtmlUrls(`<svg><!-- <a title=" -->${EVIL}</svg>`).resources).toEqual(["https://evil.example/a.png"]);
+    expect(extractHtmlUrls(`<svg><!-- ${EVIL} --></svg>`).resources).toEqual([]);
+  });
+
   test("tags inside comments and raw-text elements are not tags; the raw-text start tag itself is", () => {
     expect(extractHtmlUrls(`<!-- ${EVIL} -->`).resources).toEqual([]);
     expect(extractHtmlUrls(`<script src="https://cdn.example/s.js">document.write('${EVIL}')</script>`).resources).toEqual([

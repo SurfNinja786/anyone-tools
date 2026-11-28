@@ -153,6 +153,9 @@ function forwardFinder(html: string, needle: string): (from: number) => number {
  * Comments (to "-->", "--!>", or an abrupt "<!-->" / "<!--->") and the content of raw-text
  * elements (RAW_TEXT, up to their end tag) are skipped, as a browser skips them, so a stray quote
  * in there hides nothing. An unclosed comment or raw-text element runs to the end of the file.
+ * Inside <svg> or <math> (foreign content) a browser parses style, script, title and textarea as
+ * markup, so raw text is skipped only outside them. The depth only fails closed: an unclosed <svg>
+ * keeps everything after it scanned, and a stray end tag never takes the depth below 0.
  * Hand-written rather than a regex: a quote-aware regex backtracks on input such as many '<a"x"'
  * and, past a few MB, JavaScriptCore silently returns no match, hiding later tags.
  */
@@ -161,6 +164,13 @@ export function* htmlTags(html: string): Generator<HtmlTag> {
   const commentEnd = forwardFinder(html, "-->");
   const commentBangEnd = forwardFinder(html, "--!>");
   const endTags = new Map<string, RegExp>();
+  let foreignDepth = 0;
+  /** True when `name` (lowercase) starts at `at` as a whole tag name. */
+  const nameAt = (at: number, name: string) => {
+    if (html.slice(at, at + name.length).toLowerCase() !== name) return false;
+    const c = html[at + name.length];
+    return c === undefined || isSpace(c) || c === "/" || c === ">";
+  };
   let i = 0;
   while ((i = html.indexOf("<", i)) >= 0) {
     if (html.startsWith("<!--", i)) {
@@ -177,16 +187,20 @@ export function* htmlTags(html: string): Generator<HtmlTag> {
     }
     let j = i + 1;
     if (!isLetter(html[j])) {
+      if (html[j] === "/" && foreignDepth > 0 && (nameAt(j + 1, "svg") || nameAt(j + 1, "math"))) foreignDepth--;
       i = j;
       continue;
     }
     const nameStart = j;
     while (j < n && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") j++;
     const tag: HtmlTag = { name: html.slice(nameStart, j).toLowerCase(), attrs: [] };
+    let selfClosing = false;
     for (;;) {
-      while (j < n && (isSpace(html[j]) || html[j] === "/")) j++;
+      let slash = false;
+      while (j < n && (isSpace(html[j]) || html[j] === "/")) slash = html[j++] === "/";
       if (j >= n) return; // end of file inside a tag
       if (html[j] === ">") {
+        selfClosing = slash; // "/>" right after a separator, as in <svg/>; in <svg a=b/> the "/" is part of the value
         j++;
         break;
       }
@@ -214,7 +228,8 @@ export function* htmlTags(html: string): Generator<HtmlTag> {
     }
     yield tag;
     i = j;
-    if (RAW_TEXT.has(tag.name)) {
+    if ((tag.name === "svg" || tag.name === "math") && !selfClosing) foreignDepth++;
+    else if (foreignDepth === 0 && RAW_TEXT.has(tag.name)) {
       let end = endTags.get(tag.name);
       if (!end) endTags.set(tag.name, (end = new RegExp(`</${tag.name}(?=[\\t\\n\\f\\r />])`, "gi")));
       end.lastIndex = i;
