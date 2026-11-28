@@ -2526,3 +2526,20 @@ git commit -m "docs(status): record live network verification"
 - **VPS provisioning and deployment:** this is an owner action, done with `docs/status/deploy-guide.md` once the owner has chosen a VPS and a domain.
 - **Buying the UNS name:** an owner action, done with `docs/status/name-guide.md`.
 - **Part 2 (`anyone-host`):** it gets its own plan.
+
+---
+
+## Implementation notes
+
+Deliberate deviations from this plan, made during implementation and review:
+
+- **HTTP limits:** `httpGet` caps the header block (16 KiB) and body (`maxBodyBytes`, 2 MB for the list), counts the dial inside the timeout, honours `Content-Length`, parses chunk sizes strictly, and handles sockets that error or close before handlers attach.
+- **Domain pattern:** `DOMAIN_PATTERN` (strict lowercase LDH labels under `.anyone`, 253 chars max) is applied in the verifier and again in the renderer before a name becomes a link. Duplicate domains keep their first valid line; later ones go to `dropped`.
+- **Bounds:** the verifier rejects `published` more than 5 minutes in the future, `valid-until` before `published`, and windows over 7 days (code `bounds`); the parser rejects timestamps `Date` would roll over (code `parse`). The future-skew message names the local clock.
+- **Signer fallback:** `fetchVerifiedHostsList` keeps the most serious error across signers, and on success returns `rejected[]` so a tampered document from an earlier signer is still logged.
+- **Bootstrap heuristic:** a stale-list round where every probe fails is treated as "anon not bootstrapped" (nothing recorded, `offline`), unless a non-`fetch` error proved the client can reach signers.
+- **Journald markers:** under systemd (`JOURNAL_STREAM` set) log lines carry `<N>` priority prefixes; every line is sanitised (C0/C1 controls, U+2028/U+2029) centrally.
+- **Config and startup:** separate `LIST_TIMEOUT_MS`, range-checked config, fail-fast exit codes, crash handlers, temp-file sweep, a round-duration log and a warning when a round outlasts the interval.
+- **`anonrc.client` replaces `anonrc.snippet`:** the deploy guide installs a complete client-only anonrc instead of appending to the packaged one, so no relay settings survive.
+- **`anon@default`:** docs check `anon@default`, the real unit; plain `anon` is a wrapper that always reports active.
+- **`wire.ts`:** the round deps are built by `buildDeps(cfg, {dial, db, log, write, now?, socksReachable?})`, so `main.ts` is thin and `test/integration.test.ts` drives a full round through the real wiring with a fake dial.
