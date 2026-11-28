@@ -3,12 +3,13 @@ import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { loadConfig, msUntilNextMark, type StatusConfig } from "./config";
 import { StatusDb } from "./db";
-import { installCrashHandlers, sanitizeLogLine } from "./log";
+import { formatLogLine, installCrashHandlers } from "./log";
 import { sweepTempFiles, writeAtomic } from "./render";
 import { runRound, type LogLevel } from "./round";
 
+const journald = Boolean(process.env.JOURNAL_STREAM);
 const log = (level: LogLevel, msg: string) =>
-  (level === "error" ? console.error : console.log)(`${new Date().toISOString()} ${level.toUpperCase()} ${sanitizeLogLine(msg)}`);
+  (level === "error" ? console.error : console.log)(formatLogLine(level, msg, { journald }));
 
 installCrashHandlers(process, log, (code) => process.exit(code));
 
@@ -16,7 +17,7 @@ let cfg: StatusConfig;
 try {
   cfg = loadConfig();
 } catch (e) {
-  console.error(`anyone-status: invalid configuration: ${sanitizeLogLine((e as Error).message)}`);
+  log("error", `anyone-status: invalid configuration: ${(e as Error).message}`);
   process.exit(2);
 }
 
@@ -25,7 +26,7 @@ try {
   await mkdir(dirname(cfg.dbPath), { recursive: true });
   db = new StatusDb(cfg.dbPath);
 } catch (e) {
-  console.error(`anyone-status: cannot open database at ${sanitizeLogLine(cfg.dbPath)}: ${sanitizeLogLine(String((e as Error).message ?? e))}`);
+  log("error", `anyone-status: cannot open database at ${cfg.dbPath}: ${String((e as Error).message ?? e)}`);
   process.exit(1);
 }
 const dial = socksDial({ host: cfg.socksHost, port: cfg.socksPort });

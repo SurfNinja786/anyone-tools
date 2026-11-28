@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { installCrashHandlers, MAX_LOG_CHARS, sanitizeLogLine } from "../src/log";
+import { formatLogLine, installCrashHandlers, MAX_LOG_CHARS, sanitizeLogLine } from "../src/log";
 
 describe("sanitizeLogLine", () => {
   test("escapes ESC, CR, LF, NUL and DEL; keeps tab and printable text", () => {
@@ -52,5 +52,26 @@ describe("installCrashHandlers", () => {
     installCrashHandlers(proc, (level, msg) => logs.push(`${level}: ${msg}`), () => {});
     proc.emit("unhandledRejection", "plain string");
     expect(logs).toEqual(["error: unhandledRejection: plain string"]);
+  });
+});
+
+describe("formatLogLine", () => {
+  const at = new Date(Date.UTC(2026, 10, 27, 12, 0, 0));
+  test("plain format for local runs: timestamp, level word, sanitized message", () => {
+    expect(formatLogLine("info", "hi\nthere", { journald: false, at })).toBe("2026-11-27T12:00:00.000Z INFO hi\\x0athere");
+    expect(formatLogLine("warn", "w", { journald: false, at })).toBe("2026-11-27T12:00:00.000Z WARN w");
+    expect(formatLogLine("error", "e", { journald: false, at })).toBe("2026-11-27T12:00:00.000Z ERROR e");
+  });
+
+  test("journald format prefixes sd-daemon priority markers and keeps the level word", () => {
+    expect(formatLogLine("info", "i", { journald: true, at })).toBe("<6>2026-11-27T12:00:00.000Z INFO i");
+    expect(formatLogLine("warn", "w", { journald: true, at })).toBe("<4>2026-11-27T12:00:00.000Z WARN w");
+    expect(formatLogLine("error", "e", { journald: true, at })).toBe("<3>2026-11-27T12:00:00.000Z ERROR e");
+  });
+
+  test("a message cannot forge a priority marker or a second line", () => {
+    const line = formatLogLine("info", "x\n<3>fake", { journald: true, at });
+    expect(line.startsWith("<6>")).toBe(true);
+    expect(line.includes("\n")).toBe(false);
   });
 });

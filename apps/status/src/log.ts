@@ -14,6 +14,19 @@ export function sanitizeLogLine(msg: string): string {
     .slice(0, MAX_LOG_CHARS);
 }
 
+/** sd-daemon(3) priority prefixes, which journald turns into the entry's priority. */
+const JOURNALD_PRIORITY: Record<LogLevel, string> = { info: "<6>", warn: "<4>", error: "<3>" };
+
+/**
+ * Formats one log line: ISO timestamp, level word, sanitized message. With `journald` (running
+ * under systemd, i.e. JOURNAL_STREAM is set) it starts with a priority marker so that
+ * `journalctl -p warning` works.
+ */
+export function formatLogLine(level: LogLevel, msg: string, opts: { journald: boolean; at?: Date }): string {
+  const line = `${(opts.at ?? new Date()).toISOString()} ${level.toUpperCase()} ${sanitizeLogLine(msg)}`;
+  return opts.journald ? JOURNALD_PRIORITY[level] + line : line;
+}
+
 interface ProcessLike {
   on(event: "unhandledRejection" | "uncaughtException", listener: (reason: unknown) => void): unknown;
 }
