@@ -18,20 +18,28 @@ export const TIMEOUTS = {
   /** `systemctl restart <unit>` by default (anon@default stops gracefully, then rebuilds circuits). */
   restartUnit: 120_000,
   /**
-   * apt-get waits this long for the dpkg lock (-o DPkg::Lock::Timeout). On a fresh server,
-   * unattended-upgrades and apt-daily hold it for the first few minutes after boot.
+   * How long setup waits for apt's locks, which unattended-upgrades and apt-daily hold for the
+   * first few minutes after boot on a fresh server. Two mechanisms share this budget:
+   * - -o DPkg::Lock::Timeout makes apt-get itself wait for the dpkg locks (lock-frontend, lock).
+   * - Nothing makes apt-get wait for /var/lib/apt/lists/lock (update) or /var/cache/apt/archives/lock
+   *   (install downloads): pkgAcquire::GetLock fails at once. installPackages retries those every
+   *   APT_LOCK_RETRY_MS until this much time has passed since the first attempt.
    */
   aptLockWaitSec: 300,
   /**
-   * The lock wait (5 min) plus 15 min of work: a slow mirror for update; for install, downloading
-   * and configuring anon and nginx on a small VPS, which is normally 1-3 min. Lock wait + work
-   * always fits inside the deadline.
+   * Per attempt: apt's own dpkg-lock wait (5 min) plus 15 min of work (a slow mirror for update;
+   * for install, downloading and configuring anon and nginx on a small VPS, normally 1-3 min).
+   * The lists/archives retries happen between attempts, outside this deadline, so no attempt is
+   * cut short by them. Worst case overall: 5 min of retries plus one 20 min attempt.
    */
   aptUpdate: 20 * 60_000,
   aptInstall: 20 * 60_000,
   /** debconf-set-selections fails at once on a locked database; it never waits. */
   debconf: 60_000,
 } as const;
+
+/** Pause between apt-get attempts while a lists or archives lock is held. */
+export const APT_LOCK_RETRY_MS = 10_000;
 
 /**
  * The watchdog's worst case, step by step (spec "watchdog"; per-step deadlines from Tasks 17, 19

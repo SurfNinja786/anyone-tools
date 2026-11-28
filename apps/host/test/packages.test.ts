@@ -124,24 +124,86 @@ describe("preseedTerms and installPackages", () => {
     expect(install.indexOf("Dpkg::Options::=--force-confold")).toBeLessThan(install.indexOf("install"));
   });
 
-  test("the dpkg lock still held after the wait gives a clear error", async () => {
-    const sys = new FakeSys().onExec((cmd, args) =>
-      cmd === "apt-get" && args.includes("install")
-        ? {
-            code: 100,
-            stdout: "",
-            stderr:
-              "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1234 (unattended-upgr)\n" +
-              "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?",
-          }
-        : undefined,
-    );
-    const err = await installPackages(sys).catch((e) => e);
+  test("the dpkg lock still held after apt's own 5-minute wait gives a clear error, with no extra retries", async () => {
+    const sys = new FakeSys();
+    sys.onExec((cmd, args) => {
+      if (cmd !== "apt-get" || !args.includes("install")) return undefined;
+      sys.advance(300_000); // DPkg::Lock::Timeout: apt itself waited for the dpkg lock
+      return {
+        code: 100,
+        stdout: "",
+        stderr:
+          "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1234 (unattended-upgr)\n" +
+          "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?",
+      };
+    });
+    const sleeps: number[] = [];
+    const err = await installPackages(sys, { sleep: async (ms) => void sleeps.push(ms) }).catch((e) => e);
+    expect(sleeps).toEqual([]);
+    expect(sys.commands().filter((c) => c.includes(" install ")).length).toBe(1);
     expect(err).toBeInstanceOf(PackagesError);
+    expect(err.message).toMatch(/still held after 5 minutes/);
     expect(err.message).toMatch(/another apt or dpkg is running/);
     expect(err.message).toMatch(/automatic updates/);
     expect(err.message).toContain("ps aux | grep -E 'apt|dpkg'");
     expect(err.message).toContain("unattended-upgr");
+  });
+
+  const LISTS_LOCK = {
+    code: 100,
+    stdout: "",
+    stderr: "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 999 (apt-get)\nE: Unable to lock directory /var/lib/apt/lists/",
+  };
+  /** A sleep that moves the fake clock, so the retry budget is measured with sys.now(). */
+  const clockSleep = (sys: FakeSys, sleeps: number[]) => async (ms: number) => {
+    sleeps.push(ms);
+    sys.advance(ms);
+  };
+
+  test("the apt lists lock (not covered by DPkg::Lock::Timeout) is retried every 10 s until it is free", async () => {
+    let failures = 2;
+    const sys = new FakeSys().onExec((cmd, args) => (cmd === "apt-get" && args.includes("update") && failures-- > 0 ? LISTS_LOCK : undefined));
+    const sleeps: number[] = [];
+    await installPackages(sys, { sleep: clockSleep(sys, sleeps) });
+    expect(sleeps).toEqual([10_000, 10_000]);
+    expect(sys.commands().filter((c) => c.endsWith(" update")).length).toBe(3);
+    expect(sys.commands().at(-1)).toContain(" install ");
+  });
+
+  test("the archives lock during install is retried too", async () => {
+    let failures = 1;
+    const sys = new FakeSys().onExec((cmd, args) =>
+      cmd === "apt-get" && args.includes("install") && failures-- > 0
+        ? { code: 100, stdout: "", stderr: "E: Could not get lock /var/cache/apt/archives/lock\nE: Unable to lock directory /var/cache/apt/archives/" }
+        : undefined,
+    );
+    const sleeps: number[] = [];
+    await installPackages(sys, { sleep: clockSleep(sys, sleeps) });
+    expect(sleeps).toEqual([10_000]);
+  });
+
+  test("a lock held for the whole budget ends with the still-held message", async () => {
+    const sys = new FakeSys().onExec((cmd, args) => (cmd === "apt-get" && args.includes("update") ? LISTS_LOCK : undefined));
+    const sleeps: number[] = [];
+    const err = await installPackages(sys, { sleep: clockSleep(sys, sleeps) }).catch((e) => e);
+    expect(err).toBeInstanceOf(PackagesError);
+    expect(err.message).toMatch(/still held after 5 minutes/);
+    expect(err.message).toContain("/var/lib/apt/lists/lock");
+    expect(err.message).toContain("ps aux | grep -E 'apt|dpkg'");
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBe(TIMEOUTS.aptLockWaitSec * 1000);
+    expect(sys.commands().some((c) => c.includes(" install "))).toBe(false);
+  });
+
+  test("a non-lock exit 100 fails at once, with no retry", async () => {
+    const sys = new FakeSys().onExec((cmd, args) =>
+      cmd === "apt-get" && args.includes("update") ? { code: 100, stdout: "", stderr: "E: The repository 'x' does not have a Release file." } : undefined,
+    );
+    const sleeps: number[] = [];
+    const err = await installPackages(sys, { sleep: clockSleep(sys, sleeps) }).catch((e) => e);
+    expect(err.message).toMatch(/installing packages failed: .*Release file/);
+    expect(err.message).not.toMatch(/still held/);
+    expect(sleeps).toEqual([]);
+    expect(sys.commands().length).toBe(1);
   });
 
   test("an apt failure is a PackagesError that keeps apt's message", async () => {

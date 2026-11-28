@@ -2,7 +2,7 @@ import { sha256Hex } from "../hash";
 import { type HttpsResponse, type Net, NetError } from "../net";
 import { PATHS } from "../paths";
 import { ExecError, run, type Sys, writeFileAtomic } from "../sys";
-import { TIMEOUTS } from "./timeouts";
+import { APT_LOCK_RETRY_MS, TIMEOUTS } from "./timeouts";
 
 export const ANON_REPO_URL = "https://deb.en.anyone.tech";
 export const ANON_KEY_URL = "https://deb.en.anyone.tech/anon.asc";
@@ -16,7 +16,7 @@ export const ANON_TERMS_URL = "https://www.anyone.io/terms";
 
 /** apt-get and debconf get no terminal; the parent environment is not inherited (see ExecOptions.env). */
 const NONINTERACTIVE = { DEBIAN_FRONTEND: "noninteractive" };
-/** Wait for the dpkg lock instead of failing at once. */
+/** apt-get itself waits for the dpkg locks (not the lists or archives locks: see aptGet). */
 const APT_LOCK_WAIT = ["-o", `DPkg::Lock::Timeout=${TIMEOUTS.aptLockWaitSec}`];
 /**
  * /etc/anon/anonrc is a conffile and we edit it. On an upgrade that ships a new anonrc, keep ours
@@ -97,26 +97,59 @@ export async function preseedTerms(sys: Sys): Promise<void> {
   }
 }
 
-/** apt-get update, then install anon and nginx without prompts. Upgrades an older anon. */
-export async function installPackages(sys: Sys): Promise<void> {
+/** apt's exit 100 for a lock someone else holds (dpkg, lists or archives). */
+const LOCK_HELD = /Could not get lock|Unable to lock directory/;
+
+class LockStillHeld extends Error {
+  constructor(readonly cause: ExecError) {
+    super(cause.message);
+  }
+}
+
+/**
+ * Runs apt-get, retrying every APT_LOCK_RETRY_MS while it exits 100 because a lock is held, until
+ * TIMEOUTS.aptLockWaitSec has passed since the first attempt (measured with sys.now()).
+ */
+async function aptGet(sys: Sys, args: string[], timeoutMs: number, sleep: (ms: number) => Promise<void>): Promise<void> {
+  const start = sys.now();
+  for (;;) {
+    try {
+      await run(sys, "apt-get", args, { env: NONINTERACTIVE, timeoutMs });
+      return;
+    } catch (e) {
+      if (!(e instanceof ExecError) || e.timedOut || e.code !== 100 || !LOCK_HELD.test(e.stderr)) throw e;
+      if (sys.now() - start >= TIMEOUTS.aptLockWaitSec * 1000) throw new LockStillHeld(e);
+      await sleep(APT_LOCK_RETRY_MS);
+    }
+  }
+}
+
+/**
+ * apt-get update, then install anon and nginx without prompts. Upgrades an older anon.
+ * `sleep` (between lock retries) is injectable for tests.
+ */
+export async function installPackages(sys: Sys, opts: { sleep?: (ms: number) => Promise<void> } = {}): Promise<void> {
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
   try {
-    await run(sys, "apt-get", [...APT_LOCK_WAIT, "update"], { env: NONINTERACTIVE, timeoutMs: TIMEOUTS.aptUpdate });
-    await run(sys, "apt-get", [...APT_LOCK_WAIT, ...KEEP_CONFFILES, "install", "-y", "--no-install-recommends", "anon", "nginx"], {
-      env: NONINTERACTIVE,
-      timeoutMs: TIMEOUTS.aptInstall,
-    });
+    await aptGet(sys, [...APT_LOCK_WAIT, "update"], TIMEOUTS.aptUpdate, sleep);
+    await aptGet(
+      sys,
+      [...APT_LOCK_WAIT, ...KEEP_CONFFILES, "install", "-y", "--no-install-recommends", "anon", "nginx"],
+      TIMEOUTS.aptInstall,
+      sleep,
+    );
   } catch (e) {
+    if (e instanceof LockStillHeld) {
+      throw new PackagesError(
+        `the package lock is still held after ${TIMEOUTS.aptLockWaitSec / 60} minutes: another apt or dpkg is running ` +
+          `(on a new server this is usually the automatic updates). ${CHECK_BUSY} apt said: ${e.cause.message}`,
+      );
+    }
     if (e instanceof ExecError && e.timedOut) {
       // Only apt-get itself is killed on a timeout; its dpkg children may keep running.
       throw new PackagesError(
         `installing packages timed out: ${e.message}. apt or dpkg may still be running in the background. ` +
           CHECK_BUSY,
-      );
-    }
-    if (e instanceof ExecError && /Could not get lock|Unable to acquire the dpkg frontend lock/.test(e.stderr)) {
-      throw new PackagesError(
-        `another apt or dpkg is running, and it still held the package lock after ${TIMEOUTS.aptLockWaitSec / 60} minutes ` +
-          `(on a new server this is usually the automatic updates). ${CHECK_BUSY} apt said: ${e.message}`,
       );
     }
     if (e instanceof ExecError) throw new PackagesError(`installing packages failed: ${e.message}`);
