@@ -1,6 +1,7 @@
 import { fetchVerifiedHostsList, httpGet, socksDial, tcpReachable } from "@anyone-tools/hosts-list";
 import { loadConfig, msUntilNextMark } from "./config";
 import { StatusDb } from "./db";
+import { sanitizeLogLine } from "./log";
 import { sweepTempFiles, writeAtomic } from "./render";
 import { runRound, type LogLevel } from "./round";
 
@@ -8,7 +9,7 @@ const cfg = loadConfig();
 const db = new StatusDb(cfg.dbPath);
 const dial = socksDial({ host: cfg.socksHost, port: cfg.socksPort });
 const log = (level: LogLevel, msg: string) =>
-  (level === "error" ? console.error : console.log)(`${new Date().toISOString()} ${level.toUpperCase()} ${msg}`);
+  (level === "error" ? console.error : console.log)(`${new Date().toISOString()} ${level.toUpperCase()} ${sanitizeLogLine(msg)}`);
 
 const deps = {
   db,
