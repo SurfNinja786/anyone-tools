@@ -138,6 +138,26 @@ describe("extractHtmlUrls", () => {
     ]);
   });
 
+  test("a quoted value longer than the window is unscannable even if a quote-blind read ends at a > inside it", async () => {
+    const html = `<img alt="${"a > b ".repeat(4 * 1024)}" src="https://evil.example/a.png">`;
+    expect(html.indexOf('" src') > 20 * 1024).toBe(true);
+    expect(extractHtmlUrls(html).unscannable).toBe(1);
+    const sys = new FakeSys().seedFile("/s/index.html", html);
+    expect((await scanSite(sys, "/s")).map((f) => `${f.level} ${f.kind}`)).toEqual(["warn unscannable-tag"]);
+  });
+
+  test("a quote that never closes before the end of the file is not a warning: nothing after it can load", () => {
+    const withGt = extractHtmlUrls(`<img src="https://a.example/1.png"><p title="${"x>".repeat(20_000)}`);
+    expect(withGt).toEqual({ resources: ["https://a.example/1.png"], links: [], redirects: [], unscannable: 0 });
+    expect(extractHtmlUrls(`<p title="${"x".repeat(30_000)}`).unscannable).toBe(0);
+    // The quote-blind read of such a tag still reports what it sees, as extra findings.
+    expect(extractHtmlUrls(`<img title='x src="https://b.example/2.png">${"y".repeat(30_000)}`).resources).toContain("https://b.example/2.png");
+  });
+
+  test("a tag cut off by the end of the file is dropped, as a browser drops it, without a warning", () => {
+    expect(extractHtmlUrls(`<p>ok</p><img src=x.png alt=y`)).toEqual({ resources: [], links: [], redirects: [], unscannable: 0 });
+  });
+
   test("results are deduplicated by list, attribute and value", () => {
     expect(extractHtmlUrls(`<img src="a.png"><img src="a.png"><script>'${EVIL}'</script><img srcset="a.png 1x">`)).toEqual({
       resources: ["a.png", "https://evil.example/a.png", "a.png"], // src and srcset are different attributes
@@ -167,7 +187,8 @@ describe("extractHtmlUrls", () => {
       return performance.now() - started;
     };
     let total = 0;
-    total += time(() => expect(extractHtmlUrls('<a title="'.repeat(500_000)).unscannable).toBe(500_000));
+    total += time(() => expect(extractHtmlUrls('<a title="'.repeat(500_000)).unscannable).toBe(0)); // no ">" anywhere: nothing can load
+    total += time(() => expect(extractHtmlUrls(`${'<a title="'.repeat(500_000)}>`).unscannable).toBeGreaterThan(0));
     // Every ">" is inside quotes for every candidate: the budget stops the scan, with a warning.
     total += time(() => {
       const r = extractHtmlUrls(`${'<a x=">"'.repeat(600_000)}"${EVIL}`);

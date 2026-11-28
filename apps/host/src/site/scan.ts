@@ -164,26 +164,37 @@ function findBefore(html: string, ch: string, from: number, limit: number): numb
 }
 
 /**
+ * Why a candidate parse stopped: "closed" at its ">"; "limit" at the window's end with the file
+ * going on (the tag may continue, so it cannot be checked); "eof" at the end of the file (a browser
+ * drops a tag cut off there); "unterminated" at a quote that never closes anywhere in the rest of the
+ * file (a browser reads the rest of the file as that value, so no later tag can load).
+ */
+type StopReason = "closed" | "limit" | "eof" | "unterminated";
+
+/**
  * Parses one candidate tag starting at `start` ("<" plus a letter), entirely inside [start, limit).
  * With `quotes`, a quoted value hides ">" and runs to its closing quote; without, quotes are plain
- * characters (stripped from the ends of values) and the tag ends at the first ">". Returns the tag
- * and where it ended, or null when it did not end (unterminated quote, or no ">") inside the window.
+ * characters (stripped from the ends of values) and the tag ends at the first ">". `lastQuote` is
+ * the last index of each quote character in the file, so "unterminated" is an O(1) check.
  */
 function parseCandidate(
   html: string,
   start: number,
   limit: number,
   quotes: boolean,
+  lastQuote: Record<string, number>,
   cost: { units: number },
-): { tag: HtmlTag; end: number } | null {
+): { tag: HtmlTag; stop: StopReason; at: number } {
+  const n = html.length;
   let j = start + 1;
   const nameStart = j;
   while (j < limit && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") j++;
   const tag: HtmlTag = { name: html.slice(nameStart, j).toLowerCase(), attrs: [] };
+  const cut = (at: number) => ({ tag, stop: (limit >= n ? "eof" : "limit") as StopReason, at });
   for (;;) {
     while (j < limit && (isSpace(html[j]) || html[j] === "/")) j++;
-    if (j >= limit) return null;
-    if (html[j] === ">") return { tag, end: j + 1 };
+    if (j >= limit) return cut(j);
+    if (html[j] === ">") return { tag, stop: "closed", at: j + 1 };
     const attrStart = j++; // a first "=" belongs to the name
     while (j < limit && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">" && html[j] !== "=") j++;
     const attr = html.slice(attrStart, j).toLowerCase();
@@ -195,7 +206,7 @@ function parseCandidate(
       const q = html[j];
       if (quotes && (q === '"' || q === "'")) {
         const close = findBefore(html, q, j + 1, limit);
-        if (close < 0) return null;
+        if (close < 0) return j >= lastQuote[q]! ? { tag, stop: "unterminated", at: limit } : cut(limit);
         value = html.slice(j + 1, close);
         j = close + 1;
       } else {
@@ -213,41 +224,60 @@ function parseCandidate(
 /**
  * Every possible start tag, for finding URLs, with no skip rules a browser's context could defeat.
  * Every "<" followed by an ASCII letter is a candidate, wherever it is (comments, scripts, styles,
- * other tags' values), and each is parsed on its own from its own "<": quote-aware within a
- * TAG_WINDOW, then, if a quote does not close or no ">" ends it there, quote-blind up to the first
- * ">" in the window. A candidate with no ">" in its window, or any candidate once the step budget
- * is spent, counts as unscannable (a warning: fail closed). Overlapping candidates only add false
- * positives. Linear: each candidate costs at most two windows, and the budget caps the total.
+ * other tags' values), and each is parsed on its own from its own "<", quote-aware, within a
+ * TAG_WINDOW:
+ * - closed: its attributes are checked.
+ * - limit (the tag runs past the window): unscannable, a warning (fail closed), even when a
+ *   quote-blind re-read finds a ">" in the window, since that ">" may sit inside a long value
+ *   with a src after it. The blind read's attributes are still checked as extra findings.
+ * - unterminated (a quote that never closes before the end of the file): no warning, since a
+ *   browser reads the rest of the file as that value and nothing after it can load. The blind
+ *   read's attributes are still checked.
+ * - eof: dropped, as a browser drops it. Likewise, once no ">" is left in the file, no later tag can
+ *   close, and the remaining candidates are skipped in O(1).
+ * A candidate with no ">" in its window and neither quote character's last occurrence in it can
+ * only stop at the limit, so it is unscannable without being parsed (O(1)). Overlapping
+ * candidates only add false positives. Linear: each candidate costs at most two windows, and a
+ * global work budget caps the total; once it is spent, every later candidate that could still
+ * close is unscannable.
  */
 export function possibleTags(html: string): { tags: HtmlTag[]; unscannable: number } {
   const n = html.length;
   const nextGt = forwardFinder(html, ">");
+  const lastQuote = { '"': html.lastIndexOf('"'), "'": html.lastIndexOf("'") };
   const budget = STEP_BUDGET_PER_CHAR * n + (1 << 20);
   const cost = { units: 0 };
   const tags: HtmlTag[] = [];
   let unscannable = 0;
   for (let i = html.indexOf("<"); i >= 0; i = html.indexOf("<", i + 1)) {
     if (!isLetter(html[i + 1])) continue;
-    const limit = Math.min(n, i + TAG_WINDOW);
     const gt = nextGt(i + 1);
-    if (gt < 0 || gt >= limit) {
-      unscannable++; // no ">" at all in its window: O(1), however many such candidates there are
+    if (gt < 0) break; // no ">" left in the file: no tag from here on can close or load
+    const limit = Math.min(n, i + TAG_WINDOW);
+    const holdsLast = (q: '"' | "'") => lastQuote[q] >= i && lastQuote[q] < limit;
+    if (gt >= limit && !holdsLast('"') && !holdsLast("'")) {
+      // No ">" in the window, and no quote in it can be one that never closes: the parse could
+      // only stop at the limit. Unscannable, decided in O(1) however many such candidates there are.
+      unscannable++;
       continue;
     }
     if (cost.units >= budget) {
       unscannable++;
       continue;
     }
-    const aware = parseCandidate(html, i, limit, true, cost);
-    cost.units += (aware ? aware.end : limit) - i;
-    if (aware) {
+    const aware = parseCandidate(html, i, limit, true, lastQuote, cost);
+    cost.units += aware.at - i;
+    if (aware.stop === "closed") {
       tags.push(aware.tag);
       continue;
     }
-    const blind = parseCandidate(html, i, gt + 1, false, cost);
-    cost.units += gt + 1 - i;
-    if (blind) tags.push(blind.tag);
-    else unscannable++;
+    if (aware.stop === "eof") continue;
+    if (aware.stop === "limit") unscannable++;
+    if (gt < limit) {
+      const blind = parseCandidate(html, i, gt + 1, false, lastQuote, cost);
+      cost.units += blind.at - i;
+      if (blind.stop === "closed") tags.push(blind.tag);
+    }
   }
   return { tags, unscannable };
 }
