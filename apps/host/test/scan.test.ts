@@ -704,3 +704,43 @@ describe("compressed and other key containers (Phase 5b, item 0)", () => {
     ]);
   });
 });
+
+describe("Phase 5b review: gzip limits and the exact key header", () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const KEY_HEADER = enc("== ed25519v1-secret: type0 ==\0\0\0");
+
+  test("a large gzip whose key is past the inflated prefix is unchecked, not clean (B4)", async () => {
+    const big = new Uint8Array(2 << 20);
+    crypto.getRandomValues(big.subarray(0, 65536));
+    for (let i = 65536; i < big.length; i += 65536) big.set(big.subarray(0, 65536), i); // random-looking, barely compressible
+    for (let i = 0; i < big.length; i += 4096) big[i] = i & 0xff;
+    big.set(KEY_HEADER, big.length - 200);
+    const gz = gzipSync(big, { level: 0 }); // stored: over GUNZIP_HEAD of input
+    expect(gz.length).toBeGreaterThan(256 * 1024);
+    const sys = new FakeSys().seedFile("/s/site-backup.tar.gz", gz);
+    expect((await scanSite(sys, "/s")).map((f) => [f.level, f.kind])).toEqual([["warn", "archive-unchecked"]]);
+  });
+
+  test("an archive over the 5 MiB read cap is unchecked (B4)", async () => {
+    const sys = new FakeSys().seedFile("/s/media.tar", new Uint8Array(5 * 1024 * 1024 + 1)).seedFile("/s/x.tgz", new Uint8Array(6 << 20));
+    expect((await scanSite(sys, "/s")).map((f) => [f.kind, f.file])).toEqual([
+      ["archive-unchecked", "media.tar"],
+      ["archive-unchecked", "x.tgz"],
+    ]);
+  });
+
+  test("the gzip work per scan is capped at 32 MiB of output; later archives are unchecked (B8)", async () => {
+    const one = gzipSync(new Uint8Array((1 << 20) - 4096)); // just under the 1 MiB per-file cap, about 1 KiB compressed
+    const sys = new FakeSys();
+    for (let i = 0; i < 40; i++) sys.seedFile(`/s/a${String(i).padStart(2, "0")}.gz`, one);
+    const f = await scanSite(sys, "/s");
+    const unchecked = f.filter((x) => x.kind === "archive-unchecked").map((x) => x.file);
+    expect(unchecked.length).toBe(8);
+    expect(unchecked[0]).toBe("a32.gz");
+  });
+
+  test("text that only mentions the key header is not a key (B7)", async () => {
+    const sys = new FakeSys().seedFile("/s/notes.txt", "anon key files start with == ed25519v1-secret: type0 == and then 64 bytes");
+    expect(await scanSite(sys, "/s")).toEqual([]);
+  });
+});

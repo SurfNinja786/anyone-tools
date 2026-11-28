@@ -636,27 +636,40 @@ const HS_SECRET_KEY_NAME = "hs_ed25519_secret_key";
 const KEY_SCAN_BYTES = 64 * 1024;
 /** Archives are checked up to MAX_TEXT_BYTES, whatever their size limit as small files. */
 const ARCHIVE_EXT = /\.(?:tar|gz|tgz)$/i;
-const KEY_PREFIXES = ["== ed25519v1-secret", "== ed25519v1-public"].map((p) => new TextEncoder().encode(p));
-/** Searched for anywhere: a secret key inside pax, cpio, a stored zip, or a renamed key file. */
-const SECRET_KEY_MARK = new TextEncoder().encode("== ed25519v1-secret");
+/** The exact 32-byte headers of anon's (Tor's) ed25519 key files; a text that only mentions them does not match. */
+const SECRET_KEY_HEADER = new TextEncoder().encode("== ed25519v1-secret: type0 ==\0\0\0");
+const PUBLIC_KEY_HEADER = new TextEncoder().encode("== ed25519v1-public: type0 ==\0\0\0");
+const KEY_PREFIXES = [SECRET_KEY_HEADER, PUBLIC_KEY_HEADER];
 /** gzip: only this much compressed input is inflated, to at most GUNZIP_MAX_OUT bytes. */
 const GUNZIP_HEAD = 256 * 1024;
 const GUNZIP_MAX_OUT = 1 << 20;
+/** Total gzip output per scan; once it would be passed, every further archive is unchecked. */
+export const GUNZIP_SCAN_BUDGET = 32 << 20;
+
+/** Inflated bytes so far in one scan (B8). */
+export interface InflateBudget {
+  used: number;
+}
 
 /**
  * "key" for a key file or an archive holding one; "unchecked" for gzip data that could not be
- * inflated within the bounds (a bomb, a large archive, or corrupt data): never treated as clean.
- * gzip is recognised by its magic bytes (1f 8b), whatever the file's name.
+ * fully checked within the bounds (a bomb, input beyond the inflated head, corrupt data, or the
+ * scan's inflate budget spent): never treated as clean. gzip is recognised by its magic bytes
+ * (1f 8b), whatever the file's name.
  */
-export function keyCheck(b: Uint8Array): "key" | "unchecked" | null {
+export function keyCheck(b: Uint8Array, budget: InflateBudget = { used: 0 }): "key" | "unchecked" | null {
   if (b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b) {
+    if (budget.used + GUNZIP_MAX_OUT > GUNZIP_SCAN_BUDGET) return "unchecked";
     let inflated: Uint8Array;
     try {
       inflated = gunzipSync(b.subarray(0, GUNZIP_HEAD), { maxOutputLength: GUNZIP_MAX_OUT, finishFlush: zlibConstants.Z_SYNC_FLUSH });
     } catch {
+      budget.used += GUNZIP_MAX_OUT;
       return "unchecked"; // RangeError (over the output cap) or Z_DATA_ERROR
     }
-    return looksLikeKey(inflated) ? "key" : null;
+    budget.used += inflated.length;
+    if (looksLikeKey(inflated)) return "key";
+    return b.length > GUNZIP_HEAD ? "unchecked" : null; // the rest of the archive was never looked at
   }
   return looksLikeKey(b) ? "key" : null;
 }
@@ -680,14 +693,14 @@ function tarField(h: Uint8Array, at: number, len: number): string {
 }
 
 /**
- * True for an anon/Tor key file (by its "== ed25519v1-secret" or "-public" header), any bytes that
- * contain "== ed25519v1-secret" anywhere (pax, cpio, a stored zip, a key at an offset), or a tar whose
+ * True for an anon/Tor key file (by its exact 32-byte "== ed25519v1-secret: type0 ==" or "-public"
+ * header), any bytes that contain the secret header anywhere (pax, cpio, a stored zip, a key at an offset), or a tar whose
  * headers name hs_ed25519_secret_key (ustar name and prefix fields, and GNU long names). Bounded by
  * the bytes given: one step per 512-byte header, data blocks skipped.
  */
 export function looksLikeKey(b: Uint8Array): boolean {
   if (KEY_PREFIXES.some((p) => startsWith(b, p))) return true;
-  if (Buffer.from(b.buffer, b.byteOffset, b.byteLength).indexOf(SECRET_KEY_MARK) >= 0) return true;
+  if (Buffer.from(b.buffer, b.byteOffset, b.byteLength).indexOf(SECRET_KEY_HEADER) >= 0) return true;
   for (let off = 0; off + 512 <= b.length; ) {
     const h = b.subarray(off, off + 512);
     if (h.every((c) => c === 0)) return false;
@@ -724,6 +737,7 @@ async function readListed(sys: Sys, root: string, rel: string, maxBytes: number)
 export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree; limits?: WalkLimits } = {}): Promise<Finding[]> {
   const { root, entries } = opts.tree ?? (await walkSource(sys, src, opts.limits));
   const out: Finding[] = [];
+  const inflateBudget: InflateBudget = { used: 0 };
   const reportedDots = new Set<string>();
   for (const e of entries) {
     const dot = dotAncestor(e.rel);
@@ -757,8 +771,10 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
       out.push(secretKeyFinding(e.rel));
       continue;
     }
-    if (e.size <= KEY_SCAN_BYTES || (ARCHIVE_EXT.test(e.rel) && e.size <= MAX_TEXT_BYTES)) {
-      const verdict = keyCheck(await readListed(sys, root, e.rel, Math.max(KEY_SCAN_BYTES, MAX_TEXT_BYTES)));
+    if (ARCHIVE_EXT.test(e.rel) && e.size > MAX_TEXT_BYTES) {
+      out.push({ level: "warn", kind: "archive-unchecked", file: e.rel, detail: "could not check this archive for keys" });
+    } else if (e.size <= KEY_SCAN_BYTES || ARCHIVE_EXT.test(e.rel)) {
+      const verdict = keyCheck(await readListed(sys, root, e.rel, Math.max(KEY_SCAN_BYTES, MAX_TEXT_BYTES)), inflateBudget);
       if (verdict === "key") {
         out.push(secretKeyFinding(e.rel));
         continue;
