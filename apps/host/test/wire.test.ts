@@ -5,6 +5,7 @@ import net, { type AddressInfo } from "node:net";
 import { makeSignedDoc } from "../../../packages/hosts-list/test/helpers/sign";
 import { TIMEOUTS } from "../src/system/timeouts";
 import {
+  hostAnyoneNet,
   LIST_TIMEOUT_MS,
   localClientChecks,
   makeAnyoneNet,
@@ -203,5 +204,26 @@ describe("deadlines (part of the watchdog's worst-case sum)", () => {
     dials.length = 0;
     expect((await a.networkCheck()).state).toBe("network");
     expect(dials).toEqual(LIVE_SIGNERS.map((host) => ({ host, timeoutMs: 30_000 })));
+  });
+});
+
+describe("hostAnyoneNet: the wiring commands use", () => {
+  test("dials through net.dial and runs the real local checks first", async () => {
+    let dialed = 0;
+    const n = fakeNet({
+      dial: () => {
+        dialed++;
+        return Promise.reject(new Error("unreachable"));
+      },
+    });
+    const sys = new FakeSys().onExec((_c, args) => (args[0] === "is-active" ? { code: 0, stdout: "active\n", stderr: "" } : undefined));
+    // SOCKS port 9050 not reachable: a local fault, no signer dialed
+    expect(await hostAnyoneNet(sys, n).networkCheck()).toEqual({ state: "local", detail: "anon's SOCKS port 127.0.0.1:9050 refuses connections" });
+    expect(dialed).toBe(0);
+    // reachable and active: the signers are dialed through net.dial
+    n.tcpReachable = async () => true;
+    expect((await hostAnyoneNet(sys, n).networkCheck()).state).toBe("network");
+    expect(dialed).toBe(LIVE_SIGNERS.length);
+    expect(sys.commands()).toEqual(["systemctl is-active anon@default"]);
   });
 });

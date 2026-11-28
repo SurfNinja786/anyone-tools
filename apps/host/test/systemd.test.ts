@@ -7,9 +7,11 @@ import {
   isActive,
   removeWatchdog,
   restartUnit,
+  unitLastExit,
   watchdogServiceUnit,
   watchdogTimerUnit,
 } from "../src/system/systemd";
+import { TIMEOUTS } from "../src/system/timeouts";
 import { FakeSys } from "./helpers/fake-sys";
 
 describe("unit files", () => {
@@ -128,5 +130,23 @@ describe("systemctl helpers", () => {
     const sys = new FakeSys().onExec(() => ({ code: 1, stdout: "", stderr: "Job failed" }));
     await expect(restartUnit(sys, ANON_UNIT)).rejects.toThrow(/Job failed/);
     expect(sys.commands()).toEqual(["systemctl restart anon@default"]);
+  });
+});
+
+describe("unitLastExit", () => {
+  test("reads Result and ExecMainStatus from systemctl show", async () => {
+    const sys = new FakeSys().onExec((cmd, args) =>
+      cmd === "systemctl" && args[0] === "show" ? { code: 0, stdout: "ExecMainStatus=226\nResult=exit-code\n", stderr: "" } : undefined,
+    );
+    expect(await unitLastExit(sys, "anyone-host-watchdog.service")).toEqual({ result: "exit-code", status: 226 });
+    expect(sys.calls[0]).toMatchObject({
+      args: ["show", "anyone-host-watchdog.service", "--property=Result,ExecMainStatus"],
+      opts: { timeoutMs: TIMEOUTS.systemctlQuery },
+    });
+  });
+  test("null after a timeout, a failure or unreadable output", async () => {
+    expect(await unitLastExit(new FakeSys().onExec(() => ({ code: 124, stdout: "", stderr: "", timedOut: true })), "x")).toBeNull();
+    expect(await unitLastExit(new FakeSys().onExec(() => ({ code: 1, stdout: "", stderr: "" })), "x")).toBeNull();
+    expect(await unitLastExit(new FakeSys(), "x")).toBeNull();
   });
 });

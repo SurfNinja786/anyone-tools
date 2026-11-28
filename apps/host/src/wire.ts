@@ -130,3 +130,11 @@ export function makeAnyoneNet(
     },
   };
 }
+
+/**
+ * The AnyoneNet the commands use (main.ts builds Ctx.anyone with it): dials through `net.dial`
+ * (anon's SOCKS port), with the real local-client checks from localClientChecks(sys, net).
+ */
+export function hostAnyoneNet(sys: Sys, net: Net, log?: (level: LogLevel, msg: string) => void): AnyoneNet {
+  return makeAnyoneNet(net.dial, { local: localClientChecks(sys, net), log });
+}

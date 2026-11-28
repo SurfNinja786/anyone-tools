@@ -402,3 +402,51 @@ describe("withWatchdogLock (M3)", () => {
     await expect(withWatchdogLock(sys, () => {}, async () => Promise.reject(busy))).rejects.toBe(busy);
   });
 });
+
+describe("alert settings re-read before alerting (M2)", () => {
+  test("alerts turned off during the run: no alert", async () => {
+    const w = world({ probes: DOWN4 });
+    let reads = 0;
+    w.deps.alertsNow = async () => (reads++, { alerts: OFF, lastAlertAt: null });
+    const r = await runWatchdog(w.deps, st({ alerts: ON }));
+    expect(reads).toBe(1);
+    expect(w.events).not.toContain("alert");
+    expect(r.alerted).toBe(false);
+    expect(r.result.outcome).toBe("down");
+  });
+
+  test("the alert goes to the re-read server and topic, and the re-read lastAlertAt is capped", async () => {
+    const other: AlertsConfig = { enabled: true, server: "https://ntfy.example.org", topic: "zyxwvutsrqponmlkjihgfedc" };
+    const w = world({ probes: DOWN4 });
+    const sent: AlertsConfig[] = [];
+    w.deps.alert = async (a) => void sent.push(a);
+    w.deps.alertsNow = async () => ({ alerts: other, lastAlertAt: null });
+    expect((await runWatchdog(w.deps, st({ alerts: OFF }))).alerted).toBe(true);
+    expect(sent).toEqual([other]);
+
+    const w2 = world({ probes: DOWN4 });
+    w2.deps.alertsNow = async () => ({ alerts: ON, lastAlertAt: NOW });
+    const r2 = await runWatchdog(w2.deps, st({ lastAlertAt: null }));
+    expect(w2.events).not.toContain("alert");
+    expect(r2.lastAlertAt).toBe(NOW);
+  });
+
+  test("a re-read that fails: logged, no alert", async () => {
+    const w = world({ probes: DOWN4 });
+    w.deps.alertsNow = async () => {
+      throw new Error("config.json is not valid JSON");
+    };
+    const r = await runWatchdog(w.deps, st());
+    expect(r.alerted).toBe(false);
+    expect(w.events).not.toContain("alert");
+    expect(w.logs.some((l) => l.level === "warn" && l.msg.includes("not valid JSON"))).toBe(true);
+  });
+
+  test("not re-read when the site is up", async () => {
+    const w = world({ probes: [true] });
+    w.deps.alertsNow = async () => {
+      throw new Error("must not be called");
+    };
+    expect((await runWatchdog(w.deps, st())).result.outcome).toBe("up");
+  });
+});

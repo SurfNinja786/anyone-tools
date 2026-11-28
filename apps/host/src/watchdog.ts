@@ -1,7 +1,7 @@
 import type { LogLevel } from "@anyone-tools/common";
 import { withHostLock } from "./locks";
 import { WATCHDOG_LOCK } from "./paths";
-import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type HostState, type WatchdogResult } from "./state";
+import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type AlertsConfig, type HostState, type WatchdogResult } from "./state";
 import type { Sys } from "./sys";
 import { ANON_UNIT } from "./system/systemd";
 import { TIMEOUTS } from "./system/timeouts";
@@ -55,7 +55,13 @@ export interface WatchdogDeps {
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   log: (level: LogLevel, msg: string) => void;
-  alert: () => Promise<void>;
+  /** Sends the down alert to `alerts` (the settings re-read by alertsNow, when given). */
+  alert: (alerts: AlertsConfig) => Promise<void>;
+  /**
+   * Re-reads the alert settings right before alerting (a plain read, no lock), so an
+   * "alerts off" made while this run waited is respected. Without it, the run's input is used.
+   */
+  alertsNow?: () => Promise<Pick<HostState, "alerts" | "lastAlertAt">>;
 }
 
 /** What a run reads from the state. */
@@ -116,7 +122,8 @@ const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
  *    each restart that did not help, at most 4 h; a restart that fixed the site keeps at least 30 min;
  *    reset only once the site has stayed up for a whole window). Wait 2 minutes after
  *    a restart, then fetch again (one retry). A skipped restart still gets the re-check.
- * 4. Still down and alerts on: alert, at most once per 6 hours.
+ * 4. Still down and alerts on: alert, at most once per 6 hours. The alert settings are re-read
+ *    first (deps.alertsNow), so an "alerts off" made during the run is respected.
  */
 export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Promise<WatchdogRun> {
   let lastAlertAt = state.lastAlertAt;
@@ -199,14 +206,24 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
 
   const detail = skip ? `still down (restart skipped, backoff): ${second.detail}` : `still down after restarting ${describeUnits(units)}: ${second.detail}`;
   deps.log("error", `site ${detail}`);
-  if (!state.alerts.enabled) return done("down", detail);
+  let current: Pick<HostState, "alerts" | "lastAlertAt"> = state;
+  if (deps.alertsNow) {
+    try {
+      current = await deps.alertsNow();
+    } catch (e) {
+      deps.log("warn", `could not re-read the alert settings (${message(e)}); not alerting`);
+      return done("down", detail);
+    }
+    lastAlertAt = current.lastAlertAt;
+  }
+  if (!current.alerts.enabled) return done("down", detail);
   const now = deps.now();
-  if (within(now, state.lastAlertAt, ALERT_MIN_INTERVAL_MS)) {
-    deps.log("info", `alert already sent at ${new Date(state.lastAlertAt!).toISOString()}; at most one every 6 hours`);
+  if (within(now, current.lastAlertAt, ALERT_MIN_INTERVAL_MS)) {
+    deps.log("info", `alert already sent at ${new Date(current.lastAlertAt!).toISOString()}; at most one every 6 hours`);
     return done("down", detail);
   }
   try {
-    await deps.alert();
+    await deps.alert(current.alerts);
     deps.log("warn", "down alert sent");
     lastAlertAt = now;
     alerted = true;

@@ -108,3 +108,24 @@ export async function isActive(sys: Sys, unit: string): Promise<string> {
 export async function restartUnit(sys: Sys, unit: string, timeoutMs: number = TIMEOUTS.restartUnit): Promise<void> {
   await run(sys, "systemctl", ["restart", unit], { timeoutMs });
 }
+
+/**
+ * The unit's last run: systemd's Result ("success", "exit-code", ...) and the main process's exit
+ * status (226 is NAMESPACE: systemd could not set up the sandbox). Null when systemctl failed,
+ * timed out or printed neither.
+ */
+export async function unitLastExit(sys: Sys, unit: string): Promise<{ result: string; status: number } | null> {
+  const r = await sys.exec("systemctl", ["show", unit, "--property=Result,ExecMainStatus"], { timeoutMs: TIMEOUTS.systemctlQuery });
+  if (r.timedOut || r.code !== 0) return null;
+  const props = new Map(
+    r.stdout
+      .split("\n")
+      .map((l) => l.split("="))
+      .filter((kv) => kv.length === 2)
+      .map(([k, v]) => [k!.trim(), v!.trim()]),
+  );
+  const result = props.get("Result");
+  const status = props.get("ExecMainStatus");
+  if (!result || !status || !/^\d+$/.test(status)) return null;
+  return { result, status: Number(status) };
+}
