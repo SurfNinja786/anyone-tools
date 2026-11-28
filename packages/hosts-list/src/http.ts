@@ -25,7 +25,7 @@ export interface HttpRequestOptions extends HttpGetOptions {
   /** UTF-8 request body, POST only, at most MAX_REQUEST_BODY_BYTES bytes. */
   body?: string;
   /**
-   * Extra request headers (at most 16). Names are letters, digits and hyphens; values are printable
+   * Extra request headers (at most 16, each name once, ignoring case). Names are letters, digits and hyphens; values are printable
    * ASCII up to 512 chars. Host, Content-Length, Transfer-Encoding, Connection, User-Agent and
    * Accept are set by httpRequest and cannot be overridden.
    */
@@ -51,9 +51,12 @@ function buildRequest(host: string, path: string, opts: HttpRequestOptions): str
   if (extra.length > MAX_EXTRA_HEADERS) throw new Error("too many request headers");
   let headerLines = "";
   let hasContentType = false;
+  const seen = new Set<string>();
   for (const [name, value] of extra) {
     if (!HEADER_NAME.test(name)) throw new Error(`invalid header name: ${JSON.stringify(name.slice(0, 80))}`);
     if (RESERVED_HEADERS.has(name.toLowerCase())) throw new Error(`header cannot be overridden: ${name}`);
+    if (seen.has(name.toLowerCase())) throw new Error(`header given twice: ${name}`);
+    seen.add(name.toLowerCase());
     if (!HEADER_VALUE.test(value)) throw new Error(`invalid value for header ${name}`);
     if (name.toLowerCase() === "content-type") hasContentType = true;
     headerLines += `${name}: ${value}\r\n`;

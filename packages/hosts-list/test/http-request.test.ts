@@ -101,6 +101,8 @@ describe("httpRequest", () => {
       ["a reserved header (Host)", { headers: { host: "evil.anyone" }, timeoutMs: 1000, readBody: false }],
       ["a reserved header (Content-Length)", { headers: { "Content-Length": "5" }, timeoutMs: 1000, readBody: false }],
       ["a reserved header (Transfer-Encoding)", { headers: { "transfer-encoding": "chunked" }, timeoutMs: 1000, readBody: false }],
+      ["a header name repeated in another case", { headers: { Title: "a", title: "b" }, timeoutMs: 1000, readBody: false }],
+      ["Content-Type twice", { method: "POST", headers: { "Content-Type": "a/b", "content-type": "c/d" }, timeoutMs: 1000, readBody: false }],
       ["too many headers", { headers: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`X-H${i}`, "v"])), timeoutMs: 1000, readBody: false }],
     ];
     for (const [name, opts] of cases) {
@@ -115,5 +117,55 @@ describe("httpRequest", () => {
   test("host and path checks still apply", async () => {
     await expect(httpRequest(direct, "x.anyone\r\nX: y", "/", { timeoutMs: 1000, readBody: false })).rejects.toThrow(/invalid host/);
     await expect(httpRequest(direct, "x.anyone", "/a b", { method: "POST", timeoutMs: 1000, readBody: false })).rejects.toThrow(/invalid path/);
+  });
+});
+
+describe("exact request bytes", () => {
+  let raw: net.Server;
+  let rawPort = 0;
+  const seen: string[] = [];
+
+  beforeAll(async () => {
+    raw = net.createServer((sock) => {
+      let buf = Buffer.alloc(0);
+      sock.on("data", (d: Buffer) => {
+        buf = Buffer.concat([buf, d]);
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        const m = /Content-Length: (\d+)/.exec(buf.subarray(0, end).toString("latin1"));
+        if (buf.length < end + 4 + Number(m?.[1] ?? 0)) return;
+        seen.push(buf.toString("latin1"));
+        sock.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+      });
+    });
+    await new Promise<void>((r) => raw.listen(0, "127.0.0.1", () => r()));
+    rawPort = (raw.address() as AddressInfo).port;
+  });
+  afterAll(() => {
+    raw.close();
+  });
+
+  const capturing: Dial = () =>
+    new Promise((resolve, reject) => {
+      const s = net.connect(rawPort, "127.0.0.1");
+      s.once("connect", () => resolve(s));
+      s.once("error", reject);
+    });
+
+  test("GET sends exactly these bytes", async () => {
+    seen.length = 0;
+    const r = await httpRequest(capturing, "h", "/path", { timeoutMs: 2000, readBody: true });
+    expect(r).toMatchObject({ status: 200, body: "ok" });
+    expect(seen).toEqual(["GET /path HTTP/1.1\r\nHost: h\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\nConnection: close\r\n\r\n"]);
+  });
+
+  test("POST sends exactly these bytes", async () => {
+    seen.length = 0;
+    await httpRequest(capturing, "h", "/t", { method: "POST", body: "hi ✓", headers: { Title: "x" }, timeoutMs: 2000, readBody: true });
+    expect(seen).toEqual([
+      "POST /t HTTP/1.1\r\nHost: h\r\nUser-Agent: anyone-tools\r\nAccept: */*\r\nTitle: x\r\n" +
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\nConnection: close\r\n\r\n" +
+        Buffer.from("hi ✓").toString("latin1"),
+    ]);
   });
 });
