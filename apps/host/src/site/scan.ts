@@ -22,6 +22,29 @@ export type FindingKind =
   | "private-file"
   | "archive-unchecked";
 
+/**
+ * The fixed texts of the findings, as `publish` prints them. docs/host/first-site.md quotes each
+ * one (apps/host/test/docs.test.ts keeps them in step).
+ */
+export const FINDING_TEXT = {
+  secretKey:
+    "looks like a hidden-service key (or a backup of one): anyone who has it can take over that address; publish always refuses this",
+  unscannableTag: "a tag is too long or malformed to check",
+  git: "a .git folder holds your whole edit history; it is never served, but keep it out of the site folder",
+  dotfile: "hidden files are never served and often hold private data (passwords, drafts)",
+  privateFile: "this file is private on disk",
+  privateFileTail: "publishing makes it public",
+  archiveUnchecked: "could not check this archive for keys",
+  imageTooLarge: "too large to check for location data",
+  gps: "has GPS location data: it can show where the photo was taken",
+  imageUnreadable: "its metadata could not be read; check it for location data",
+  textTooLarge: "too large to scan for external links; check it by hand",
+  redirectNote: "sends visitors off the Anyone network without a click",
+  textUrlNote: "an outside address appears in this file; check that nothing loads from it",
+  linkNote: "visitors who click it leave the Anyone network",
+  sweepTooMany: "addresses; not all were checked",
+} as const;
+
 /** "warn" blocks a publish unless --force; "info" is only shown. */
 export interface Finding {
   level: "warn" | "info";
@@ -582,7 +605,7 @@ function sweepFindings(file: string, text: string, reported: string[], css: bool
     }
   }
   if (state.truncated) {
-    out.push({ level: "warn", kind: "external-url-in-text", file, detail: `more than ${MAX_SWEEP_CANDIDATES} addresses; not all were checked` });
+    out.push({ level: "warn", kind: "external-url-in-text", file, detail: `more than ${MAX_SWEEP_CANDIDATES} ${FINDING_TEXT.sweepTooMany}` });
   }
   return out;
 }
@@ -604,7 +627,7 @@ function textFindings(file: string, text: string): Finding[] {
     const { resources, links, redirects, unscannable } = extractHtmlUrls(text, { anyHref: XML_EXT.test(file) });
     const css = htmlCssUrls(text);
     if (unscannable > 0) {
-      out.push({ level: "warn", kind: "unscannable-tag", file, detail: `a tag is too long or malformed to check (${unscannable} found)` });
+      out.push({ level: "warn", kind: "unscannable-tag", file, detail: `${FINDING_TEXT.unscannableTag} (${unscannable} found)` });
     }
     external("external-resource", resources);
     out.push(...trackerFindings(file, text));
@@ -679,7 +702,7 @@ function secretKeyFinding(rel: string): Finding {
     level: "warn",
     kind: "secret-key",
     file: rel,
-    detail: "looks like a hidden-service key (or a backup of one): anyone who has it can take over that address; publish always refuses this",
+    detail: FINDING_TEXT.secretKey,
   };
 }
 
@@ -750,8 +773,8 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
           kind: isGit ? "git" : "dotfile",
           file: dot,
           detail: isGit
-            ? "a .git folder holds your whole edit history; it is never served, but keep it out of the site folder"
-            : "hidden files are never served and often hold private data (passwords, drafts)",
+            ? FINDING_TEXT.git
+            : FINDING_TEXT.dotfile,
         });
       }
       continue;
@@ -765,35 +788,35 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
     if (e.kind !== "file") continue;
     const st = await sys.stat(posix.join(root, e.rel)); // lstat; a swapped file fails later, in the read or the copy
     if (st?.type === "file" && (st.mode & 0o004) === 0) {
-      out.push({ level: "warn", kind: "private-file", file: e.rel, detail: `this file is private on disk (mode ${(st.mode & 0o777).toString(8)}); publishing makes it public` });
+      out.push({ level: "warn", kind: "private-file", file: e.rel, detail: `${FINDING_TEXT.privateFile} (mode ${(st.mode & 0o777).toString(8)}); ${FINDING_TEXT.privateFileTail}` });
     }
     if (posix.basename(e.rel) === HS_SECRET_KEY_NAME) {
       out.push(secretKeyFinding(e.rel));
       continue;
     }
     if (ARCHIVE_EXT.test(e.rel) && e.size > MAX_TEXT_BYTES) {
-      out.push({ level: "warn", kind: "archive-unchecked", file: e.rel, detail: "could not check this archive for keys" });
+      out.push({ level: "warn", kind: "archive-unchecked", file: e.rel, detail: FINDING_TEXT.archiveUnchecked });
     } else if (e.size <= KEY_SCAN_BYTES || ARCHIVE_EXT.test(e.rel)) {
       const verdict = keyCheck(await readListed(sys, root, e.rel, Math.max(KEY_SCAN_BYTES, MAX_TEXT_BYTES)), inflateBudget);
       if (verdict === "key") {
         out.push(secretKeyFinding(e.rel));
         continue;
       }
-      if (verdict === "unchecked") out.push({ level: "warn", kind: "archive-unchecked", file: e.rel, detail: "could not check this archive for keys" });
+      if (verdict === "unchecked") out.push({ level: "warn", kind: "archive-unchecked", file: e.rel, detail: FINDING_TEXT.archiveUnchecked });
     }
     if (IMAGE_EXT.test(e.rel)) {
       if (e.size > MAX_IMAGE_BYTES) {
-        out.push({ level: "info", kind: "too-large", file: e.rel, detail: "too large to check for location data" });
+        out.push({ level: "info", kind: "too-large", file: e.rel, detail: FINDING_TEXT.imageTooLarge });
         continue;
       }
       const gps = imageHasGps(await readListed(sys, root, e.rel, MAX_IMAGE_BYTES));
-      if (gps === "gps") out.push({ level: "warn", kind: "gps", file: e.rel, detail: "has GPS location data: it can show where the photo was taken" });
-      else if (gps === "unreadable") out.push({ level: "info", kind: "image-unreadable", file: e.rel, detail: "its metadata could not be read; check it for location data" });
+      if (gps === "gps") out.push({ level: "warn", kind: "gps", file: e.rel, detail: FINDING_TEXT.gps });
+      else if (gps === "unreadable") out.push({ level: "info", kind: "image-unreadable", file: e.rel, detail: FINDING_TEXT.imageUnreadable });
       continue;
     }
     if (HTML_EXT.test(e.rel) || CSS_EXT.test(e.rel) || JS_EXT.test(e.rel)) {
       if (e.size > MAX_TEXT_BYTES) {
-        out.push({ level: "warn", kind: "too-large", file: e.rel, detail: "too large to scan for external links; check it by hand" });
+        out.push({ level: "warn", kind: "too-large", file: e.rel, detail: FINDING_TEXT.textTooLarge });
         continue;
       }
       out.push(...textFindings(e.rel, decodeText(await readListed(sys, root, e.rel, MAX_TEXT_BYTES))));
@@ -803,8 +826,8 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
 }
 
 const WARN_NOTES: Partial<Record<FindingKind, string>> = {
-  "external-redirect": " (sends visitors off the Anyone network without a click)",
-  "external-url-in-text": " (an outside address appears in this file; check that nothing loads from it)",
+  "external-redirect": ` (${FINDING_TEXT.redirectNote})`,
+  "external-url-in-text": ` (${FINDING_TEXT.textUrlNote})`,
 };
 
 export function blockingFindings(findings: Finding[]): Finding[] {
@@ -816,6 +839,6 @@ export function formatFindings(findings: Finding[]): string {
   const line = (f: Finding) =>
     f.level === "warn"
       ? `  ! ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${WARN_NOTES[f.kind] ?? ""}`
-      : `  i ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${f.kind === "external-link" ? " (visitors who click it leave the Anyone network)" : ""}`;
+      : `  i ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${f.kind === "external-link" ? ` (${FINDING_TEXT.linkNote})` : ""}`;
   return [...blockingFindings(findings), ...findings.filter((f) => f.level === "info")].map(line).join("\n");
 }
