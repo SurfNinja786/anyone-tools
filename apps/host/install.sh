@@ -41,7 +41,9 @@ download() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto-redir =https -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$1"
+    # --https-only states the intent, but GNU wget applies it only to recursive downloads: it does
+    # not stop a redirect to http://. The signature and the SHA-256 checks below still apply.
+    wget --https-only -q -O "$2" "$1"
   else
     echo "Install curl or wget first: apt-get install -y curl" >&2
     exit 1

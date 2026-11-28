@@ -32,6 +32,8 @@ let script = "";
 let unsetScript = "";
 /** PATH folder holding every tool of /usr/bin except openssl. */
 let noOpensslBin = "";
+/** PATH folder holding every tool of /usr/bin except curl, so the script falls back to wget. */
+let noCurlBin = "";
 /** PATH folder whose openssl claims to be 1.1.1. */
 let oldOpensslBin = "";
 let files: Record<string, string | Uint8Array> = {};
@@ -49,6 +51,11 @@ beforeAll(async () => {
   await mkdir(noOpensslBin);
   for (const name of await readdir("/usr/bin")) {
     if (name !== "openssl") await symlink(join("/usr/bin", name), join(noOpensslBin, name));
+  }
+  noCurlBin = join(dir, "no-curl-bin");
+  await mkdir(noCurlBin);
+  for (const name of await readdir("/usr/bin")) {
+    if (name !== "curl") await symlink(join("/usr/bin", name), join(noCurlBin, name));
   }
   oldOpensslBin = join(dir, "old-openssl-bin");
   await mkdir(oldOpensslBin);
@@ -200,6 +207,22 @@ describe("install.sh, other cases", () => {
     const ok = await install(target, { script: unsetScript, args: ["--skip-signature-check"] });
     expect(ok.code).toBe(0);
     expect(await installed(target)).toBe(true);
+  });
+
+  test.skipIf(!Bun.which("wget"))("without curl it falls back to wget --https-only and still checks the download (final review M4)", async () => {
+    expect(await readFile(script, "utf8")).toContain('wget --https-only -q -O "$2" "$1"');
+    // GNU wget applies --https-only to recursive downloads only, so this http:// test server still
+    // works; what protects the wget path is the checksum (and the signature, with OpenSSL 3).
+    files = { [NAME]: BINARY_TEXT, SHA256SUMS: GOOD_SUMS };
+    const ok = join(dir, "wget/bin");
+    const r = await install(ok, { path: noCurlBin, args: ["--skip-signature-check"] });
+    expect(r.code).toBe(0);
+    expect(await installed(ok)).toBe(true);
+    files = { [NAME]: BINARY_TEXT, SHA256SUMS: `${"0".repeat(64)}  ${NAME}\n` };
+    const bad = join(dir, "wgetbad/bin");
+    const r2 = await install(bad, { path: noCurlBin, args: ["--skip-signature-check"] });
+    expect(r2.err).toContain("Checksum mismatch");
+    expect(await installed(bad)).toBe(false);
   });
 
   test("a missing signature file installs nothing", async () => {
