@@ -4,10 +4,12 @@ import { requireRoot, type Ctx } from "../context";
 import { withHostLock } from "../locks";
 import { PATHS, PUBLISH_LOCK, STATE_LOCK } from "../paths";
 import { releaseId } from "../site/publish";
-import { loadState } from "../state";
+import { loadState, StateError, type HostState } from "../state";
+import { run } from "../sys";
 import { AnonrcError, unapplyAnonrc } from "../system/anonrc";
-import { defaultSiteEnabled, removeNginxSite } from "../system/nginx";
-import { ANON_UNIT, removeWatchdog, restartUnit } from "../system/systemd";
+import { defaultSiteEnabled, foreignNginxSite, removeNginxSite } from "../system/nginx";
+import { ANON_UNIT, foreignWatchdogUnits, removeWatchdog, restartUnit, tryRestartUnit } from "../system/systemd";
+import { TIMEOUTS } from "../system/timeouts";
 import { holdWatchdogLock } from "../watchdog";
 import { backupKeys } from "./backup";
 
@@ -17,6 +19,17 @@ export const DELETE_WORDS = "delete my keys";
  * /etc/anon (the package's and AppArmor's), and not the state folder, which uninstall deletes.
  */
 export const ANONRC_KEPT_BACKUP = "/var/backups/anonrc.anyone-host.bak";
+
+/** Written when anon rejected anonrc without our block, so a re-run does not restart anon either (B6). */
+const ANONRC_REJECTED_MARKER = `${PATHS.stateDir}/anonrc-rejected`;
+const SETUP_HINT = ' Fix it, or move it away and run "anyone-host setup" again.';
+
+/** `nginx -t`, and when it passes, `systemctl try-reload-or-restart nginx`. A missing nginx is fine. */
+async function reloadNginxIfValid(sys: Ctx["sys"]): Promise<void> {
+  const r = await sys.exec("nginx", ["-t"], { timeoutMs: TIMEOUTS.nginxTest });
+  if (r.code !== 0 || r.timedOut) return;
+  await run(sys, "systemctl", ["try-reload-or-restart", "nginx"], { timeoutMs: TIMEOUTS.nginxReload });
+}
 
 const code = (e: unknown) => (e as { code?: unknown } | null)?.code;
 
@@ -44,7 +57,16 @@ async function keepAnonrcBackup(ctx: Ctx): Promise<string | null> {
 export const uninstallCommand: Command = async (ctx, args) => {
   requireRoot(ctx);
   const { sys } = ctx;
-  const state = await loadState(sys); // a plain read; a missing file is fine (nothing recorded to restore)
+  let state: HostState;
+  try {
+    state = await loadState(sys); // a plain read; a missing file is fine (nothing recorded to restore)
+  } catch (e) {
+    if (!(e instanceof StateError)) throw e;
+    throw new StateError(
+      `uninstall needs it to know whether to turn nginx's default site back on: ${e.message.replace(SETUP_HINT, "")}. ` +
+        "Fix it, or move it away and run uninstall again (nginx's default site then stays as it is).",
+    );
+  }
   ctx.io.out(
     `This removes anyone-host's watchdog, its anon and nginx settings and the published site files. ` +
       `anon and nginx stay installed. Your source folder (such as ${PATHS.siteSource}) is not touched.`,
@@ -71,25 +93,37 @@ export const uninstallCommand: Command = async (ctx, args) => {
   if (backupFile) ctx.io.out(`Saved your keys to ${await backupKeys(ctx, backupFile, false)}.`); // a failure stops here, before any removal
 
   // ---- removals ----
-  if ((await sys.exists(PATHS.watchdogTimer)) || (await sys.exists(PATHS.watchdogService))) {
+  let warned = false;
+  const warn = (msg: string) => {
+    warned = true;
+    ctx.io.err(`Warning: ${msg}`);
+  };
+  const foreignUnits = await foreignWatchdogUnits(sys);
+  if (foreignUnits.length > 0) {
+    for (const f of foreignUnits) warn(`${f} was not written by anyone-host, so it was left alone.`);
+  } else if ((await sys.exists(PATHS.watchdogTimer)) || (await sys.exists(PATHS.watchdogService))) {
     await removeWatchdog(sys); // also stops a check in progress
     ctx.io.out("Removed the watchdog timer.");
   }
-  let ok = true;
   await holdWatchdogLock(
     sys,
     () => ctx.io.out("Waiting for a watchdog check in progress to finish (at most a few minutes)..."),
     async () => {
+      // B6: while the state folder is there, this or an earlier (interrupted) run may have removed
+      // our block without restarting anon, so anon may still serve the old site.
+      const stateLeft = await sys.exists(PATHS.stateDir);
       try {
         if (await unapplyAnonrc(sys)) {
           await restartUnit(sys, ANON_UNIT);
           ctx.io.out(`Removed the hidden service from ${PATHS.anonrc}.`);
+        } else if (stateLeft && !(await sys.exists(ANONRC_REJECTED_MARKER))) {
+          await tryRestartUnit(sys, ANON_UNIT).catch((e) => warn(`could not restart anon: ${describeError(e)}`));
         }
         await sys.rm(PATHS.anonrcBackup); // anonrc is back as the owner had it: a stale copy must never be restored
       } catch (e) {
         if (!(e instanceof AnonrcError)) throw e;
-        ok = false;
-        ctx.io.err(`Warning: ${describeError(e)}.`);
+        warn(`${describeError(e)}.`);
+        if (stateLeft) await sys.writeFile(ANONRC_REJECTED_MARKER, "", 0o600).catch(() => {}); // a re-run must not restart anon either
         const kept = await keepAnonrcBackup(ctx);
         if (kept) {
           ctx.io.out(`Your anonrc from before anyone-host is saved at ${kept} (only root can read it). It is not restored by itself.`);
@@ -97,11 +131,22 @@ export const uninstallCommand: Command = async (ctx, args) => {
         }
       }
 
-      const siteFiles = (await sys.exists(PATHS.nginxSiteAvailable)) || (await sys.exists(PATHS.nginxSiteEnabled));
-      const restoreDefault = state.disabledDefaultSite && (await sys.exists(PATHS.nginxDefaultAvailable)) && !(await defaultSiteEnabled(sys));
-      if (siteFiles || restoreDefault) {
-        await removeNginxSite(sys, { restoreDefault: state.disabledDefaultSite });
-        ctx.io.out(restoreDefault ? "Removed the nginx site and turned nginx's default site back on." : "Removed the nginx site.");
+      const foreignSite = await foreignNginxSite(sys);
+      if (foreignSite) {
+        warn(`${foreignSite}, so the nginx site was left alone.`);
+      } else {
+        try {
+          const siteFiles = (await sys.exists(PATHS.nginxSiteAvailable)) || (await sys.exists(PATHS.nginxSiteEnabled));
+          const restoreDefault = state.disabledDefaultSite && (await sys.exists(PATHS.nginxDefaultAvailable)) && !(await defaultSiteEnabled(sys));
+          if (siteFiles || restoreDefault) {
+            await removeNginxSite(sys, { restoreDefault: state.disabledDefaultSite });
+            ctx.io.out(restoreDefault ? "Removed the nginx site and turned nginx's default site back on." : "Removed the nginx site.");
+          } else if (stateLeft) {
+            await reloadNginxIfValid(sys); // B6: an interrupted run may have removed files without reloading
+          }
+        } catch (e) {
+          warn(`${describeError(e)}. Check nginx with: nginx -t`);
+        }
       }
       if (await sys.exists(PATHS.webRoot)) {
         await withHostLock(sys, PUBLISH_LOCK, () => sys.rm(PATHS.webRoot, { recursive: true }));
@@ -121,6 +166,6 @@ export const uninstallCommand: Command = async (ctx, args) => {
       if (await sys.exists(PATHS.stateDir)) await withHostLock(sys, STATE_LOCK, () => sys.rm(PATHS.stateDir, { recursive: true }));
     },
   );
-  ctx.io.out(`Done. anon and nginx stay installed. To remove the program itself: sudo rm ${PATHS.binary}`);
-  return ok ? 0 : 1;
+  ctx.io.out(`${warned ? "Done, with the warning above." : "Done."} anon and nginx stay installed. To remove the program itself: sudo rm ${PATHS.binary}`);
+  return warned ? 1 : 0;
 };

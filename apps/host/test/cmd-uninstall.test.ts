@@ -7,6 +7,7 @@ import { defaultState, saveState } from "../src/state";
 import { mergeAnonrc } from "../src/system/anonrc";
 import { nginxSiteConfig } from "../src/system/nginx";
 import { watchdogServiceUnit, watchdogTimerUnit } from "../src/system/systemd";
+import { TIMEOUTS } from "../src/system/timeouts";
 import { makeCtx } from "./helpers/ctx";
 import { FakeSys } from "./helpers/fake-sys";
 
@@ -137,6 +138,44 @@ describe("uninstall", () => {
     await expectEverythingButKeysGone(sys);
   });
 
+  test("B12: the AnonrcError path ends with \"Done, with the warning above.\"", async () => {
+    const t = makeCtx({ sys: await installed({ anonRejects: true }) });
+    await uninstallCommand(t.ctx, parseArgs(["uninstall", "--yes"]));
+    expect(t.out.at(-1)).toStartWith("Done, with the warning above.");
+  });
+
+  test("B12: an nginx failure is a warning; the rest still goes; exit 1", async () => {
+    const sys = await installed();
+    sys.onExec((cmd, args) => (cmd === "nginx" && args[0] === "-t" ? { code: 1, stdout: "", stderr: "nginx: [emerg] bad" } : undefined));
+    const t = makeCtx({ sys });
+    expect(await uninstallCommand(t.ctx, parseArgs(["uninstall", "--yes"]))).toBe(1);
+    expect(t.err.join("\n")).toContain("nginx rejected");
+    expect(await sys.exists(PATHS.webRoot)).toBe(false);
+    expect(await sys.exists(PATHS.stateDir)).toBe(false);
+    expect(t.out.at(-1)).toStartWith("Done, with the warning above.");
+  });
+
+  test("B12: a corrupt state file gets an uninstall-specific hint", async () => {
+    const sys = (await installed()).seedFile(PATHS.stateFile, "{oops", 0o600);
+    await expect(uninstallCommand(makeCtx({ sys }).ctx, parseArgs(["uninstall", "--yes"]))).rejects.toThrow(
+      /uninstall needs it to know whether to turn nginx's default site back on.*run uninstall again/,
+    );
+  });
+
+  test("B14: nginx files or watchdog units that are not anyone-host's are left alone, with a warning", async () => {
+    const sys = (await installed()).seedFile(PATHS.nginxSiteAvailable, "server { listen 80; }\n").seedFile(PATHS.watchdogTimer, "[Timer]\nOnCalendar=daily\n");
+    const t = makeCtx({ sys });
+    expect(await uninstallCommand(t.ctx, parseArgs(["uninstall", "--yes"]))).toBe(1);
+    expect(sys.text(PATHS.nginxSiteAvailable)).toBe("server { listen 80; }\n");
+    expect(await sys.exists(PATHS.nginxSiteEnabled)).toBe(true);
+    expect(sys.text(PATHS.watchdogTimer)).toBe("[Timer]\nOnCalendar=daily\n");
+    expect(await sys.exists(PATHS.watchdogService)).toBe(true);
+    expect(sys.commands().filter((c) => c.includes("anyone-host-watchdog"))).toEqual([]);
+    const err = t.err.join("\n");
+    expect(err).toContain(`${PATHS.nginxSiteAvailable} was not written by anyone-host`);
+    expect(err).toContain(`${PATHS.watchdogTimer} was not written by anyone-host`);
+  });
+
   test("an earlier kept backup is never overwritten: a timestamp suffix is added", async () => {
     const sys = (await installed({ anonRejects: true })).seedFile(ANONRC_KEPT_BACKUP, "older", 0o600);
     const t = makeCtx({ sys });
@@ -166,7 +205,25 @@ describe("uninstall", () => {
     half.calls.length = 0;
     expect(await uninstallCommand(makeCtx({ sys: half }).ctx, parseArgs(["uninstall", "--yes"]))).toBe(0);
     await expectEverythingButKeysGone(half);
-    expect(half.commands()).toEqual([]);
+    // B6: the state folder was still there, so anon (maybe still serving the old block) and nginx are refreshed.
+    expect(half.commands()).toEqual(["systemctl try-restart anon@default", "nginx -t", "systemctl try-reload-or-restart nginx"]);
+    expect(half.calls.find((c) => c.args[0] === "try-restart")!.opts?.timeoutMs).toBe(TIMEOUTS.systemctlChange);
+  });
+
+  test("B6: after an earlier run hit anon's rejection (marker), a re-run does not restart anon", async () => {
+    const sys = await installed({ anonRejects: true });
+    const first = makeCtx({ sys });
+    const rm = sys.rm.bind(sys);
+    sys.rm = async (p, o) => {
+      if (p === PATHS.stateDir) throw new Error("interrupted"); // killed just before the last step
+      return rm(p, o);
+    };
+    await expect(uninstallCommand(first.ctx, parseArgs(["uninstall", "--yes"]))).rejects.toThrow(/interrupted/);
+    sys.rm = rm;
+    sys.calls.length = 0;
+    expect(await uninstallCommand(makeCtx({ sys }).ctx, parseArgs(["uninstall", "--yes"]))).toBe(0);
+    expect(sys.commands()).not.toContain("systemctl try-restart anon@default");
+    expect(await sys.exists(PATHS.stateDir)).toBe(false);
   });
 
   test("a wrong typed confirmation keeps the keys", async () => {
