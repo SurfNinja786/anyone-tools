@@ -72,6 +72,54 @@ describe("runRound", () => {
     expect(d.db.checksSince(0).length).toBe(4);
   });
 
+  test("stale list with every probe failing → anon not bootstrapped: nothing recorded, offline", async () => {
+    const d = deps();
+    await runRound(d);
+    const before = d.db.checksSince(0).length;
+    d.fetchList = async () => {
+      throw new HostsListError("fetch", "all unreachable");
+    };
+    d.probe = async () => {
+      throw new Error("timeout");
+    };
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("offline");
+    expect(m.offlineSince).toBe(T0 + 300_000);
+    expect(d.db.checksSince(0).length).toBe(before);
+    expect(d.logs).toContain("warn: list fetch and all probes failed; treating anon client as not bootstrapped");
+    expect(d.files["index.html"]).toContain("Checker offline since");
+  });
+
+  test("not-bootstrapped offline_since keeps its first value across rounds", async () => {
+    const d = deps();
+    await runRound(d);
+    d.fetchList = async () => {
+      throw new HostsListError("fetch", "all unreachable");
+    };
+    d.probe = async () => {
+      throw new Error("timeout");
+    };
+    d.now = () => T0 + 300_000;
+    await runRound(d);
+    d.now = () => T0 + 600_000;
+    const m = await runRound(d);
+    expect(m.offlineSince).toBe(T0 + 300_000);
+  });
+
+  test("stale list with at least one probe up records checks as stale-list", async () => {
+    const d = deps();
+    await runRound(d);
+    d.fetchList = async () => {
+      throw new HostsListError("fetch", "all unreachable");
+    };
+    d.now = () => T0 + 300_000;
+    const m = await runRound(d);
+    expect(m.checkerState).toBe("stale-list");
+    expect(m.offlineSince).toBeNull();
+    expect(d.db.checksSince(0).length).toBe(4);
+  });
+
   test("tampered list is rejected loudly and not used", async () => {
     const d = deps({
       fetchList: async () => {

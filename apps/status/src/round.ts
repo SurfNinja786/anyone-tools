@@ -70,7 +70,6 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
     d.log("warn", "anon SOCKS port unreachable; skipping round");
     return publish(d, now, "offline");
   }
-  d.db.deleteMeta(META_OFFLINE);
 
   let entries: HostEntry[];
   let state: CheckerState = "ok";
@@ -81,6 +80,7 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
       validUntil: list.validUntil.getTime(),
       entries: list.entries,
     };
+    d.db.deleteMeta(META_OFFLINE); // a verified fetch proves the anon client works
     d.db.setMeta(META_LIST, JSON.stringify(stored));
     d.db.syncSites(list.entries, now);
     if (list.dropped.length) {
@@ -93,12 +93,25 @@ export async function runRound(d: RoundDeps): Promise<PageModel> {
     const tamper = TAMPER_CODES.includes(err.code);
     d.log(tamper ? "error" : "warn", `hosts list rejected (${err.code}): ${err.message}`);
     const last = loadLastGood(d.db);
-    if (!last || last.validUntil <= now) return publish(d, now, "no-list");
+    if (!last || last.validUntil <= now) {
+      d.db.deleteMeta(META_OFFLINE);
+      return publish(d, now, "no-list");
+    }
     entries = last.entries;
     state = "stale-list";
   }
 
   const rows = await checkSites(entries, d.probe, { concurrency: d.concurrency, now: d.now });
+  if (state === "stale-list") {
+    // The SOCKS port can be open while anon is still bootstrapping: every signer fetch and
+    // every probe fails. Per the spec, that is "client not bootstrapped": record nothing.
+    if (rows.length > 0 && rows.every((r) => !r.up)) {
+      if (!d.db.getMeta(META_OFFLINE)) d.db.setMeta(META_OFFLINE, String(now));
+      d.log("warn", "list fetch and all probes failed; treating anon client as not bootstrapped");
+      return publish(d, now, "offline");
+    }
+    d.db.deleteMeta(META_OFFLINE);
+  }
   d.db.insertChecks(rows);
   d.db.prune(now - 7 * DAY_MS);
   d.db.setMeta("last_round_at", String(now));
