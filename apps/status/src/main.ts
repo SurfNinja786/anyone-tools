@@ -1,7 +1,7 @@
 import { socksDial } from "@anyone-tools/hosts-list";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import { loadConfig, msUntilNextMark, type StatusConfig } from "./config";
+import { loadConfig, longRoundWarning, msUntilNextMark, type StatusConfig } from "./config";
 import { StatusDb } from "./db";
 import { formatLogLine, installCrashHandlers } from "./log";
 import { sweepTempFiles, writeAtomic } from "./render";
@@ -50,11 +50,14 @@ const swept = await sweepTempFiles(cfg.outDir);
 if (swept) log("info", `removed ${swept} leftover temp file(s) from ${cfg.outDir}`);
 const once = process.argv.includes("--once");
 while (true) {
+  const started = Date.now();
   try {
     await runRound(deps);
   } catch (e) {
     log("error", `round failed: ${(e as Error).stack ?? e}`);
   }
+  const slow = longRoundWarning(Date.now() - started, cfg.intervalMs);
+  if (slow) log("warn", slow);
   if (once) break;
   await Bun.sleep(msUntilNextMark(Date.now(), cfg.intervalMs));
 }

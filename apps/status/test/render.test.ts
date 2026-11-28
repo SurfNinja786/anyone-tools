@@ -26,6 +26,10 @@ const model: PageModel = {
 };
 
 describe("render", () => {
+  test("footer says checks run about every 5 minutes", () => {
+    expect(renderHtml(model)).toContain("about every 5 minutes");
+  });
+
   test("escapeHtml", () => {
     expect(escapeHtml(`<a href="x">'&'</a>`)).toBe("&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;");
   });

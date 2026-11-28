@@ -35,3 +35,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 export function msUntilNextMark(now: number, intervalMs: number): number {
   return intervalMs - (now % intervalMs);
 }
+
+/** The warn line for a round that ran past its slot, or null when it fit. */
+export function longRoundWarning(durationMs: number, intervalMs: number): string | null {
+  if (durationMs <= intervalMs) return null;
+  return `round took ${(durationMs / 1000).toFixed(1)}s, longer than the ${Math.round(intervalMs / 1000)}s interval; next slot skipped`;
+}

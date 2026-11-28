@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { loadConfig, msUntilNextMark } from "../src/config";
+import { loadConfig, longRoundWarning, msUntilNextMark } from "../src/config";
 
 describe("config", () => {
   test("defaults", () => {
@@ -50,5 +50,11 @@ describe("config", () => {
   test("msUntilNextMark aligns to interval", () => {
     expect(msUntilNextMark(1_000, 300_000)).toBe(299_000);
     expect(msUntilNextMark(300_000, 300_000)).toBe(300_000);
+  });
+
+  test("longRoundWarning only fires when a round outlasts the interval", () => {
+    expect(longRoundWarning(299_999, 300_000)).toBeNull();
+    expect(longRoundWarning(300_000, 300_000)).toBeNull();
+    expect(longRoundWarning(312_340, 300_000)).toBe("round took 312.3s, longer than the 300s interval; next slot skipped");
   });
 });

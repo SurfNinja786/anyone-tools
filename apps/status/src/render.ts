@@ -136,7 +136,7 @@ ${banner(m)}
 ${sites.map(row).join("\n")}
 </tbody>
 </table>
-<footer>Checks every registered <code>.anyone</code> name from the signed Anyone hosts list every 5 minutes, through the Anyone network. A site counts as up when it answers any HTTP response. Page content is never read or stored. Data: <a href="status.json">status.json</a>.</footer>
+<footer>Checks every registered <code>.anyone</code> name from the signed Anyone hosts list about every 5 minutes, through the Anyone network. A site counts as up when it answers any HTTP response. Page content is never read or stored. Data: <a href="status.json">status.json</a>.</footer>
 </body>
 </html>
 `;
