@@ -138,6 +138,12 @@ export interface Sys {
   /** lchown semantics: refuses a symlink with ELOOP and never changes a link's target. */
   chown(path: string, uid: number, gid: number): Promise<void>;
   symlink(target: string, path: string): Promise<void>;
+  /**
+   * link(2): a second name `newPath` for the file at `existing` (not followed if it is a symlink).
+   * Never overwrites: anything at `newPath`, a dangling symlink included, gives EEXIST. Some file
+   * systems (vfat, some FUSE) refuse hard links with EPERM or ENOTSUP.
+   */
+  link(existing: string, newPath: string): Promise<void>;
   readlink(path: string): Promise<string>;
   /** Milliseconds since the epoch. */
   now(): number;

@@ -361,6 +361,15 @@ export class FakeSys implements Sys {
     this.nodes.set(p, { kind: "symlink", target });
   }
 
+  /** The same Node object under two keys, like a hard link: writes through either name show in both. */
+  async link(existing: string, newPath: string): Promise<void> {
+    const [, n] = this.lookup(existing, false);
+    if (n.kind === "dir") throw fsError("EPERM", existing);
+    const p = this.target(newPath);
+    if (this.nodes.has(p)) throw fsError("EEXIST", newPath);
+    this.nodes.set(p, n);
+  }
+
   async readlink(path: string): Promise<string> {
     const [, n] = this.lookup(path, false);
     if (n.kind !== "symlink") throw fsError("EINVAL", path);

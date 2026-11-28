@@ -445,6 +445,28 @@ for (const impl of impls) {
       });
     });
 
+    describe("link", () => {
+      test("adds a second name for the same file; the original can then go", async () => {
+        await sys.writeFile(p("a"), "data", 0o600);
+        await sys.link(p("a"), p("b"));
+        await sys.rm(p("a"));
+        expect(await readText(sys, p("b"))).toBe("data");
+        expect((await sys.stat(p("b")))?.mode).toBe(0o600);
+      });
+      test("never overwrites: an existing file or a dangling symlink gives EEXIST and is left alone", async () => {
+        await sys.writeFile(p("a"), "new", 0o600);
+        await sys.writeFile(p("old"), "old", 0o600);
+        await sys.symlink(p("victim"), p("dangling"));
+        await expect(sys.link(p("a"), p("old"))).rejects.toMatchObject({ code: "EEXIST" });
+        await expect(sys.link(p("a"), p("dangling"))).rejects.toMatchObject({ code: "EEXIST" });
+        expect(await readText(sys, p("old"))).toBe("old");
+        expect(await sys.exists(p("victim"))).toBe(false);
+      });
+      test("a missing source gives ENOENT", async () => {
+        await expect(sys.link(p("nope"), p("b"))).rejects.toMatchObject({ code: "ENOENT" });
+      });
+    });
+
     describe("realpath and `within` (publish reads)", () => {
       /** src/sub/f and src/a/b/c/deep inside, outside/f with the same name outside. */
       async function tree(): Promise<string> {

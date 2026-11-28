@@ -556,6 +556,7 @@ const fsSys: Omit<Sys, "exec"> = {
     await lchown(path, uid, gid); // never follows, even if the path is swapped after the lstat
   },
   symlink: (target, path) => symlink(target, path),
+  link: (existing, newPath) => link(existing, newPath),
   readlink: (path) => readlink(path),
   now: () => Date.now(),
 };
