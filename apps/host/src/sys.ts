@@ -75,6 +75,8 @@ export interface Sys {
    * Streams `src` (opened O_NOFOLLOW, checked to be a regular file: ELOOP, EISDIR, EINVAL) into a
    * NEW file `dst` (O_EXCL|O_NOFOLLOW: EEXIST if anything is there) with exactly `mode`, then
    * fsyncs it. A failed copy removes `dst`. Returns the bytes copied. `within` applies to `src`.
+   * `maxBytes`: a source whose fstat size is over it gives EFBIG before `dst` is created, and one
+   * that grows past it while copying gives EFBIG with `dst` removed.
    *
    * `within` (both calls): an already-resolved root (from `realpath`, computed once by the caller).
    * After opening, the descriptor's real path (/proc/self/fd) must be `within` joined with `path`'s
@@ -84,7 +86,7 @@ export interface Sys {
    * safe only because fs.protected_hardlinks=1 (the Debian/Ubuntu default) stops a user from
    * hard-linking a file they do not own and cannot read and write, such as /etc/shadow.
    */
-  copyFileNoFollow(src: string, dst: string, mode: number, opts?: { within?: string }): Promise<number>;
+  copyFileNoFollow(src: string, dst: string, mode: number, opts?: { within?: string; maxBytes?: number }): Promise<number>;
   /** Resolves every symlink in `path` (realpath(3)). ENOENT when anything along it is missing. */
   realpath(path: string): Promise<string>;
   /** fsyncs a directory, so a rename or create inside it survives a power cut. ENOTDIR for a file. */

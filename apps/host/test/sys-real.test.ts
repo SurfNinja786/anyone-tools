@@ -104,6 +104,14 @@ describe("realSys", () => {
     expect((await realSys.stat(fifo))?.mode).toBe(0o600);
   });
 
+  test("copyFileNoFollow stops at maxBytes while copying, even when fstat said the file was small", async () => {
+    // /proc files are regular files whose fstat size is 0, so only the running total can catch them.
+    const dst = join(dir, `grew-${crypto.randomUUID()}`);
+    expect((await realSys.stat("/proc/self/status"))?.size).toBe(0);
+    await expect(realSys.copyFileNoFollow("/proc/self/status", dst, 0o600, { maxBytes: 10 })).rejects.toMatchObject({ code: "EFBIG" });
+    expect(await realSys.exists(dst)).toBe(false);
+  });
+
   // File-system behaviour is pinned for realSys and FakeSys together in sys-contract.test.ts.
 
   test("now() is a timestamp", () => {

@@ -196,8 +196,9 @@ export class FakeSys implements Sys {
     return n.data.slice();
   }
 
-  async copyFileNoFollow(src: string, dst: string, mode: number, opts: { within?: string } = {}): Promise<number> {
+  async copyFileNoFollow(src: string, dst: string, mode: number, opts: { within?: string; maxBytes?: number } = {}): Promise<number> {
     const n = this.regularNoFollow(src, opts.within);
+    if (opts.maxBytes !== undefined && n.data.length > opts.maxBytes) throw fsError("EFBIG", src);
     const key = this.target(dst);
     if (this.nodes.has(key)) throw fsError("EEXIST", dst);
     this.nodes.set(key, { kind: "file", data: n.data.slice(), mode, uid: 0, gid: 0 });

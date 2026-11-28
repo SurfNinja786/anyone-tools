@@ -122,12 +122,32 @@ describe("publishSite", () => {
     expect(await sys.exists(PUBLISH_LOCK)).toBe(false);
   });
 
-  test("a file whose size changed since the walk is refused", async () => {
+  test("a file that shrank since the walk is refused", async () => {
     const sys = src();
     const tree = await walkSource(sys, "/home/me/site");
-    sys.seedFile("/home/me/site/index.html", "<p>v2, longer</p>");
+    sys.seedFile("/home/me/site/index.html", "<p>");
     await expect(publishSite(sys, "/home/me/site", { now: T0, tree })).rejects.toMatchObject({ code: "ECHANGED" });
     expect(await sys.readdir(PATHS.releasesDir)).toEqual([]);
+  });
+
+  test("a file that grows past its walked size during the copy is cut off (EFBIG): no staging left, live site untouched", async () => {
+    const sys = src();
+    await publishSite(sys, "/home/me/site", { now: T0 });
+    const tree = await walkSource(sys, "/home/me/site");
+    const caps: (number | undefined)[] = [];
+    const realCopy = sys.copyFileNoFollow.bind(sys);
+    sys.copyFileNoFollow = async (s: string, d: string, m: number, o?: { within?: string; maxBytes?: number }) => {
+      caps.push(o?.maxBytes);
+      if (s.endsWith("index.html")) sys.seedFile(s, "<p>v1</p> and a lot more"); // grows after the walk
+      return realCopy(s, d, m, o);
+    };
+    const err = await publishSite(sys, "/home/me/site", { now: T0 + 1000, tree }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SourceChangedError);
+    expect(err).toMatchObject({ code: "EFBIG" });
+    expect(caps).toEqual([3, 9]); // each file's walked size
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual(["20261128T101500Z"]);
+    expect(await sys.readlink(PATHS.currentLink)).toBe("releases/20261128T101500Z");
+    expect(sys.text(`${PATHS.releasesDir}/20261128T101500Z/index.html`)).toBe("<p>v1</p>");
   });
 
   test("holds PUBLISH_LOCK during the copy and releases it after, on success and on failure", async () => {

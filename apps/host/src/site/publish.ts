@@ -91,11 +91,11 @@ export async function publishSite(
           else {
             let n: number;
             try {
-              n = await sys.copyFileNoFollow(posix.join(root, e.rel), to, 0o644, { within: root });
+              n = await sys.copyFileNoFollow(posix.join(root, e.rel), to, 0o644, { within: root, maxBytes: e.size });
             } catch (err) {
               throw asSourceChanged(err, e.rel);
             }
-            if (n !== e.size) throw new SourceChangedError(e.rel, "ECHANGED");
+            if (n !== e.size) throw new SourceChangedError(e.rel, "ECHANGED"); // it shrank
             files++;
             bytes += n;
           }

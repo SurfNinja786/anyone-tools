@@ -94,9 +94,16 @@ async function readFileNoFollow(path: string, maxBytes: number, within?: string)
   }
 }
 
-async function copyFileNoFollow(src: string, dst: string, mode: number, opts: { within?: string } = {}): Promise<number> {
-  const { fh: from } = await openRegularNoFollow(src, opts.within);
+async function copyFileNoFollow(
+  src: string,
+  dst: string,
+  mode: number,
+  opts: { within?: string; maxBytes?: number } = {},
+): Promise<number> {
+  const max = opts.maxBytes ?? Number.POSITIVE_INFINITY;
+  const { fh: from, size } = await openRegularNoFollow(src, opts.within);
   try {
+    if (size > max) throw sysError("EFBIG", src, `file is over ${max} bytes`);
     const to = await open(dst, CREATE_FLAGS, mode); // EEXIST for anything already there
     let total = 0;
     try {
@@ -105,6 +112,7 @@ async function copyFileNoFollow(src: string, dst: string, mode: number, opts: { 
       for (;;) {
         const { bytesRead } = await from.read(buf, 0, CHUNK, null);
         if (bytesRead === 0) break;
+        if (total + bytesRead > max) throw sysError("EFBIG", src, `file is over ${max} bytes`); // it grew
         for (let off = 0; off < bytesRead; ) off += (await to.write(buf, off, bytesRead - off, null)).bytesWritten;
         total += bytesRead;
       }

@@ -396,6 +396,13 @@ for (const impl of impls) {
         expect(await sys.exists(p("dst"))).toBe(false);
       });
 
+      test("maxBytes: a source over the cap gives EFBIG and creates nothing; at the cap it copies", async () => {
+        await sys.writeFile(p("src"), "12345", 0o644);
+        await expect(sys.copyFileNoFollow(p("src"), p("dst"), 0o644, { maxBytes: 4 })).rejects.toMatchObject({ code: "EFBIG" });
+        expect(await sys.exists(p("dst"))).toBe(false);
+        expect(await sys.copyFileNoFollow(p("src"), p("dst"), 0o644, { maxBytes: 5 })).toBe(5);
+      });
+
       test("an existing destination, file or symlink, gives EEXIST and is left alone", async () => {
         await sys.writeFile(p("src"), "new", 0o644);
         await sys.writeFile(p("dst"), "old", 0o600);
