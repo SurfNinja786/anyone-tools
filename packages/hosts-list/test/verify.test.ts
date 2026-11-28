@@ -173,4 +173,35 @@ describe("verifyHostsDocument", () => {
     const doc = parseHostsDocument(text);
     expect(code(() => verifyHostsDocument(doc, { pinnedSigners: [signer], now: new Date("2026-11-27T12:00:00Z") }))).toBe("bounds");
   });
+
+  describe("bounds edges", () => {
+    const NOW = new Date("2026-11-27T12:00:00Z");
+    const S = 1000;
+    const MIN = 60 * S;
+    const DAY = 86_400 * S;
+    const at = (ms: number) => new Date(NOW.getTime() + ms);
+    const verifyAt = (published: Date, validUntil: Date) => {
+      const { text, signer } = makeSignedDoc({ mappings: [`good.anyone ${VALID_ADDR}`], published, validUntil });
+      return () => verifyHostsDocument(parseHostsDocument(text), { pinnedSigners: [signer], now: NOW });
+    };
+
+    test("published exactly now + 5min passes; now + 5min + 1s fails", () => {
+      expect(code(verifyAt(at(5 * MIN), at(DAY)))).toBe("no-error");
+      expect(code(verifyAt(at(5 * MIN + S), at(DAY)))).toBe("bounds");
+    });
+
+    test("the future-published message names the local clock", () => {
+      expect(verifyAt(at(5 * MIN + S), at(DAY))).toThrow(`(local clock ${NOW.toISOString()} may be behind)`);
+    });
+
+    test("a window of exactly 7 days passes; 7 days + 1s fails", () => {
+      expect(code(verifyAt(at(0), at(7 * DAY)))).toBe("no-error");
+      expect(code(verifyAt(at(0), at(7 * DAY + S)))).toBe("bounds");
+    });
+
+    test("validUntil before published fails (bounds)", () => {
+      expect(code(verifyAt(at(4 * MIN), at(2 * MIN)))).toBe("bounds");
+      expect(code(verifyAt(at(0), at(-1 * MIN)))).toBe("bounds");
+    });
+  });
 });

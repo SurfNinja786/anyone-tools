@@ -43,7 +43,13 @@ export function verifyHostsDocument(
   if (!ok) throw new HostsListError("signature", "Ed25519 signature invalid");
 
   if (doc.published.getTime() > opts.now.getTime() + MAX_FUTURE_SKEW_MS) {
-    throw new HostsListError("bounds", `published is in the future: ${doc.published.toISOString()}`);
+    throw new HostsListError(
+      "bounds",
+      `published is in the future: ${doc.published.toISOString()} (local clock ${opts.now.toISOString()} may be behind)`,
+    );
+  }
+  if (doc.validUntil.getTime() < doc.published.getTime()) {
+    throw new HostsListError("bounds", "valid-until is before published");
   }
   if (doc.validUntil.getTime() - doc.published.getTime() > MAX_WINDOW_MS) {
     throw new HostsListError("bounds", "validity window exceeds 7 days");
