@@ -15,7 +15,8 @@ export type FindingKind =
   | "git"
   | "symlink-outside"
   | "too-large"
-  | "unscannable-tag";
+  | "unscannable-tag"
+  | "external-url-in-text";
 
 /** "warn" blocks a publish unless --force; "info" is only shown. */
 export interface Finding {
@@ -68,7 +69,9 @@ export const TRACKER_PATTERNS: readonly { name: string; re: RegExp }[] = [
 ];
 
 const MAX_TEXT_BYTES = 5 * 1024 * 1024;
-const HTML_EXT = /\.(?:html?|xhtml|svg)$/i;
+const HTML_EXT = /\.(?:s?html?|xhtml|svg|xml|xsl|mml)$/i;
+/** XML-family files, where any namespaced *:href is a link (xlink:href, or another prefix bound to XLink). */
+const XML_EXT = /\.(?:xml|xsl|svg|xhtml)$/i;
 const CSS_EXT = /\.css$/i;
 const JS_EXT = /\.m?js$/i;
 const IMAGE_EXT = /\.(?:jpe?g|png)$/i;
@@ -98,25 +101,63 @@ export function isExternalUrl(raw: string): boolean {
   }
 }
 
+/** Every named character reference whose value is ASCII punctuation, plus the ones that hide a URL. */
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
+  AMP: "&",
   lt: "<",
+  LT: "<",
   gt: ">",
+  GT: ">",
   quot: '"',
+  QUOT: '"',
   apos: "'",
   colon: ":",
   sol: "/",
   bsol: "\\",
   Tab: "\t",
   NewLine: "\n",
+  comma: ",",
+  semi: ";",
+  equals: "=",
+  period: ".",
+  lpar: "(",
+  rpar: ")",
+  quest: "?",
+  num: "#",
+  excl: "!",
+  commat: "@",
+  plus: "+",
+  ast: "*",
+  lowbar: "_",
+  dollar: "$",
+  percnt: "%",
+  lsqb: "[",
+  lbrack: "[",
+  rsqb: "]",
+  rbrack: "]",
+  lcub: "{",
+  lbrace: "{",
+  rcub: "}",
+  rbrace: "}",
+  verbar: "|",
+  vert: "|",
+  Hat: "^",
+  grave: "`",
 };
-const ENTITY = /&(?:#(\d{1,10})|#[xX]([0-9a-fA-F]{1,8})|(amp|lt|gt|quot|apos|colon|sol|bsol|Tab|NewLine));?/g;
+/** Longest names first, so "&verbar" is not read as "&vert" + "bar". Numeric references take any number of digits. */
+const ENTITY = new RegExp(
+  `&(?:#(\\d+)|#[xX]([0-9a-fA-F]+)|(${Object.keys(NAMED_ENTITIES)
+    .sort((a, b) => b.length - a.length)
+    .join("|")}));?`,
+  "g",
+);
 
 /** Decodes the entities that can hide a URL's scheme or slashes, with or without the semicolon. */
 export function decodeEntities(v: string): string {
   return v.replace(ENTITY, (_, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
     if (name !== undefined) return NAMED_ENTITIES[name]!;
-    const cp = dec !== undefined ? Number(dec) : parseInt(hex!, 16);
+    const cp = dec !== undefined ? Number(dec) : parseInt(hex!, 16); // huge values become large numbers or Infinity
     return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? "�" : String.fromCodePoint(cp);
   });
 }
@@ -135,7 +176,11 @@ const isLetter = (c: string | undefined) => {
   return k >= 0x61 && k <= 0x7a;
 };
 
-/** How far one candidate tag may run before it is re-read quote-blind, then called unscannable. */
+/**
+ * How much tag text outside quoted values one candidate may have (counted from its start, and again
+ * after each quoted value) before it is re-read quote-blind, then called unscannable. Quoted values
+ * themselves may be any length, within the work budget.
+ */
 export const TAG_WINDOW = 16 * 1024;
 /**
  * Work all candidates may do, per character of the page (plus a fixed 1 Mi): one unit per character
@@ -143,6 +188,13 @@ export const TAG_WINDOW = 16 * 1024;
  */
 const STEP_BUDGET_PER_CHAR = 8;
 const ATTR_COST = 32;
+
+/** The shared work budget for one page, srcdoc documents inside it included. */
+interface Work {
+  cost: { units: number };
+  budget: number;
+}
+const newWork = (n: number): Work => ({ cost: { units: 0 }, budget: STEP_BUDGET_PER_CHAR * n + (1 << 20) });
 
 /**
  * indexOf for a needle searched from ever-increasing positions: remembers the last hit (and a miss,
@@ -155,12 +207,6 @@ function forwardFinder(html: string, needle: string): (from: number) => number {
     at = html.indexOf(needle, from);
     return at;
   };
-}
-
-/** The first index of `ch` in [from, limit), or -1. Never looks past `limit`. */
-function findBefore(html: string, ch: string, from: number, limit: number): number {
-  for (let k = from; k < limit; k++) if (html[k] === ch) return k;
-  return -1;
 }
 
 /**
@@ -180,12 +226,13 @@ type StopReason = "closed" | "limit" | "eof" | "unterminated";
 function parseCandidate(
   html: string,
   start: number,
-  limit: number,
+  windowEnd: number,
   quotes: boolean,
   lastQuote: Record<string, number>,
   cost: { units: number },
 ): { tag: HtmlTag; stop: StopReason; at: number } {
   const n = html.length;
+  let limit = windowEnd;
   let j = start + 1;
   const nameStart = j;
   while (j < limit && !isSpace(html[j]) && html[j] !== "/" && html[j] !== ">") j++;
@@ -205,10 +252,13 @@ function parseCandidate(
       while (j < limit && isSpace(html[j])) j++;
       const q = html[j];
       if (quotes && (q === '"' || q === "'")) {
-        const close = findBefore(html, q, j + 1, limit);
-        if (close < 0) return j >= lastQuote[q]! ? { tag, stop: "unterminated", at: limit } : cut(limit);
+        // A quoted value runs to its closing quote even past the window (a long data: URI is
+        // ordinary); the window then restarts after it. A quote that never closes is "unterminated".
+        if (j >= lastQuote[q]!) return { tag, stop: "unterminated", at: Math.max(limit, j) };
+        const close = html.indexOf(q, j + 1);
         value = html.slice(j + 1, close);
         j = close + 1;
+        if (quotes && limit < n) limit = Math.min(n, Math.max(limit, j + TAG_WINDOW));
       } else {
         const valueStart = j;
         while (j < limit && !isSpace(html[j]) && html[j] !== ">") j++;
@@ -235,18 +285,20 @@ function parseCandidate(
  *   read's attributes are still checked.
  * - eof: dropped, as a browser drops it. Likewise, once no ">" is left in the file, no later tag can
  *   close, and the remaining candidates are skipped in O(1).
- * A candidate with no ">" in its window and neither quote character's last occurrence in it can
- * only stop at the limit, so it is unscannable without being parsed (O(1)). Overlapping
+ * A candidate with no ">" and no quote in its window can only stop at the limit, so it is
+ * unscannable without being parsed (O(1)). Overlapping
  * candidates only add false positives. Linear: each candidate costs at most two windows, and a
  * global work budget caps the total; once it is spent, every later candidate that could still
  * close is unscannable.
  */
-export function possibleTags(html: string): { tags: HtmlTag[]; unscannable: number } {
+export function possibleTags(html: string, work?: Work): { tags: HtmlTag[]; unscannable: number } {
   const n = html.length;
   const nextGt = forwardFinder(html, ">");
+  const nextDq = forwardFinder(html, '"');
+  const nextSq = forwardFinder(html, "'");
   const lastQuote = { '"': html.lastIndexOf('"'), "'": html.lastIndexOf("'") };
-  const budget = STEP_BUDGET_PER_CHAR * n + (1 << 20);
-  const cost = { units: 0 };
+  const w = work ?? newWork(n);
+  const { cost, budget } = w;
   const tags: HtmlTag[] = [];
   let unscannable = 0;
   for (let i = html.indexOf("<"); i >= 0; i = html.indexOf("<", i + 1)) {
@@ -254,10 +306,10 @@ export function possibleTags(html: string): { tags: HtmlTag[]; unscannable: numb
     const gt = nextGt(i + 1);
     if (gt < 0) break; // no ">" left in the file: no tag from here on can close or load
     const limit = Math.min(n, i + TAG_WINDOW);
-    const holdsLast = (q: '"' | "'") => lastQuote[q] >= i && lastQuote[q] < limit;
-    if (gt >= limit && !holdsLast('"') && !holdsLast("'")) {
-      // No ">" in the window, and no quote in it can be one that never closes: the parse could
-      // only stop at the limit. Unscannable, decided in O(1) however many such candidates there are.
+    const outside = (k: number) => k < 0 || k >= limit;
+    if (gt >= limit && outside(nextDq(i)) && outside(nextSq(i))) {
+      // No ">" and no quote in the window, so nothing can carry the parse past it: it could only
+      // stop at the limit. Unscannable, decided in O(1) however many such candidates there are.
       unscannable++;
       continue;
     }
@@ -282,7 +334,10 @@ export function possibleTags(html: string): { tags: HtmlTag[]; unscannable: numb
   return { tags, unscannable };
 }
 
-const URL_ATTRS = new Set(["src", "href", "srcset", "imagesrcset", "poster", "data", "action", "formaction", "background", "xlink:href"]);
+const URL_ATTRS = new Set(["src", "href", "srcset", "imagesrcset", "poster", "data", "action", "formaction", "background", "xlink:href", "ping"]);
+/** srcdoc documents inside srcdoc documents are followed this many levels deep. */
+const MAX_SRCDOC_DEPTH = 3;
+const XML_STYLESHEET_HREF = /(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)')/;
 
 /** The URL in a meta refresh's content ("5; url='x'"), or null when it only reloads the page. */
 function refreshUrl(content: string): string | null {
@@ -297,14 +352,29 @@ function refreshUrl(content: string): string | null {
   return url || null;
 }
 
+export interface HtmlScanOptions {
+  /** XML-family files: any attribute ending in ":href" is a URL. */
+  anyHref?: boolean;
+  /** Internal: srcdoc nesting depth and the page's shared work budget. */
+  depth?: number;
+  work?: Work;
+}
+
 /**
  * URLs in the attributes of every possible tag (possibleTags), entity-decoded and deduplicated by
  * list, attribute and value. <a>/<area> href are navigation ("links"); a meta refresh navigates
- * without a click ("redirects"); everything else loads ("resources"). `unscannable` counts tags
- * too long or malformed to check. Candidates inside scripts, comments or other tags can add false
- * positives; those are warnings the owner can check or --force past, never a hidden load.
+ * without a click ("redirects"); everything else loads ("resources"), including <?xml-stylesheet
+ * href?> and, decoded and scanned in turn (MAX_SRCDOC_DEPTH levels, same budget), srcdoc documents
+ * with their CSS. `unscannable` counts tags too long or malformed to check, an unclosed
+ * xml-stylesheet, and any <!ENTITY (entity expansion is not modelled). Candidates inside scripts,
+ * comments or other tags can add false positives; those are warnings, never a hidden load.
  */
-export function extractHtmlUrls(html: string): { resources: string[]; links: string[]; redirects: string[]; unscannable: number } {
+export function extractHtmlUrls(
+  html: string,
+  opts: HtmlScanOptions = {},
+): { resources: string[]; links: string[]; redirects: string[]; unscannable: number } {
+  const depth = opts.depth ?? 0;
+  const work = opts.work ?? newWork(html.length);
   const lists = { resources: [] as string[], links: [] as string[], redirects: [] as string[] };
   const seen = new Set<string>();
   const add = (list: keyof typeof lists, attr: string, url: string) => {
@@ -313,7 +383,8 @@ export function extractHtmlUrls(html: string): { resources: string[]; links: str
     seen.add(key);
     lists[list].push(url);
   };
-  const { tags, unscannable } = possibleTags(html);
+  const { tags, unscannable: tagsUnscannable } = possibleTags(html, work);
+  let unscannable = tagsUnscannable;
   for (const { name, attrs } of tags) {
     if (name === "meta") {
       const equiv = attrs.find(([a]) => a === "http-equiv");
@@ -324,7 +395,17 @@ export function extractHtmlUrls(html: string): { resources: string[]; links: str
       }
     }
     for (const [attr, raw] of attrs) {
-      if (!URL_ATTRS.has(attr)) continue;
+      if (attr === "srcdoc" && depth < MAX_SRCDOC_DEPTH) {
+        const inner = decodeEntities(raw);
+        const r = extractHtmlUrls(inner, { anyHref: opts.anyHref, depth: depth + 1, work });
+        for (const url of r.resources) add("resources", "srcdoc", url);
+        for (const url of htmlCssUrls(inner)) add("resources", "srcdoc", url);
+        for (const url of r.links) add("links", "srcdoc", url);
+        for (const url of r.redirects) add("redirects", "srcdoc", url);
+        unscannable += r.unscannable;
+        continue;
+      }
+      if (!URL_ATTRS.has(attr) && !(opts.anyHref && attr.endsWith(":href"))) continue;
       const value = decodeEntities(raw).trim();
       if (!value) continue;
       if (attr === "srcset" || attr === "imagesrcset") {
@@ -332,6 +413,8 @@ export function extractHtmlUrls(html: string): { resources: string[]; links: str
           const url = part.trim().split(/\s+/)[0];
           if (url) add("resources", attr, url);
         }
+      } else if (attr === "ping") {
+        for (const url of value.split(/\s+/)) if (url) add("resources", attr, url);
       } else if (attr === "href" && (name === "a" || name === "area")) {
         add("links", attr, value);
       } else {
@@ -339,6 +422,20 @@ export function extractHtmlUrls(html: string): { resources: string[]; links: str
       }
     }
   }
+  // <?xml-stylesheet href="..."?> (a processing instruction, not a tag). Each is read once.
+  const piEnd = forwardFinder(html, "?>");
+  for (let at = html.indexOf("<?xml-stylesheet"); at >= 0; ) {
+    const end = piEnd(at);
+    if (end < 0) {
+      unscannable++;
+      break;
+    }
+    const m = XML_STYLESHEET_HREF.exec(html.slice(at + "<?xml-stylesheet".length, end));
+    const url = m ? decodeEntities(m[1] ?? m[2] ?? "").trim() : "";
+    if (url) add("resources", "xml-stylesheet", url);
+    at = html.indexOf("<?xml-stylesheet", end + 2);
+  }
+  if (depth === 0 && /<!ENTITY/i.test(html)) unscannable++;
   return { ...lists, unscannable };
 }
 
@@ -356,6 +453,136 @@ export function extractCssUrls(css: string): string[] {
     .filter(Boolean);
 }
 
+/** CSS URLs in a page: the raw text and its entity-decoded form (style="url(&quot;...&quot;)"), merged in order. */
+export function htmlCssUrls(html: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const url of [...extractCssUrls(html), ...extractCssUrls(decodeEntities(html))]) {
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push(url);
+  }
+  return out;
+}
+
+const CSS_ESCAPE = /\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|([^0-9a-fA-F]))/g;
+
+/** CSS escapes undone: "\" + 1-6 hex digits (and one optional whitespace) is that code point, "\" + any other character is it. */
+export function cssUnescape(css: string): string {
+  return css.replace(CSS_ESCAPE, (_, hex: string | undefined, ch: string | undefined) => {
+    if (ch !== undefined) return ch;
+    const cp = parseInt(hex!, 16);
+    return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? "�" : String.fromCodePoint(cp);
+  });
+}
+
+/** Distinct candidates one file's sweep may evaluate (each costs a URL parse); past it, a warning. */
+const MAX_SWEEP_CANDIDATES = 20_000;
+const isSlashCode = (c: number) => c === 0x2f || c === 0x5c;
+const isAlnumCode = (c: number) => (c >= 0x30 && c <= 0x39) || ((c | 0x20) >= 0x61 && (c | 0x20) <= 0x7a);
+const isSchemeCode = (c: number) => isAlnumCode(c) || c === 0x2b || c === 0x2d || c === 0x2e;
+/** Authority characters: host, userinfo, port, IPv6 brackets. */
+const isAuthorityCode = (c: number) => isAlnumCode(c) || ".-_~%@:[]".includes(String.fromCharCode(c));
+/** A path, query or fragment ends at whitespace, a quote, a backtick, an angle bracket or a parenthesis. */
+const isPathStopCode = (c: number) => c <= 0x20 || "\"'`<>()".includes(String.fromCharCode(c));
+
+interface SweepState {
+  seen: Set<string>;
+  truncated: boolean;
+}
+
+/**
+ * Absolute outside addresses anywhere in `text`, as written: an optional "scheme:", then "//" or
+ * "\\" (any run of slashes and backslashes), a host with a dot (or [IPv6]), and a path up to a
+ * delimiter. Hand-written and linear: each slash run is visited once, the scheme lookback is at
+ * most 32 characters, the authority at most 256, and a path stops before the next "//".
+ */
+function sweepText(text: string, state: SweepState): string[] {
+  const out: string[] = [];
+  const n = text.length;
+  for (let p = 0; p < n - 1; p++) {
+    if (!isSlashCode(text.charCodeAt(p)) || !isSlashCode(text.charCodeAt(p + 1))) continue;
+    let h = p + 2;
+    while (h < n && isSlashCode(text.charCodeAt(h))) h++;
+    let a = h;
+    while (a < n && a - h < 256 && isAuthorityCode(text.charCodeAt(a))) a++;
+    const authority = text.slice(h, a);
+    const host = authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d*$/, "");
+    let e = a;
+    if (host.length > 0 && !host.startsWith(".") && (host.includes(".") || host.startsWith("["))) {
+      while (e < n && e - a < 2048 && !isPathStopCode(text.charCodeAt(e))) {
+        if (isSlashCode(text.charCodeAt(e)) && e + 1 < n && isSlashCode(text.charCodeAt(e + 1))) break;
+        e++;
+      }
+      let start = p;
+      if (p > 0 && text[p - 1] === ":") {
+        let q = p - 1;
+        while (q > 0 && p - 1 - q < 32 && isSchemeCode(text.charCodeAt(q - 1))) q--;
+        while (q < p - 1 && !isAlnumCode(text.charCodeAt(q))) q++;
+        while (q < p - 1 && text.charCodeAt(q) >= 0x30 && text.charCodeAt(q) <= 0x39) q++; // a scheme starts with a letter
+        start = q; // with an empty scheme this keeps the ":", which is not an outside address
+      }
+      const candidate = text.slice(start, e);
+      if (!state.seen.has(candidate)) {
+        if (state.seen.size >= MAX_SWEEP_CANDIDATES) state.truncated = true;
+        else {
+          state.seen.add(candidate);
+          if (isExternalUrl(candidate)) out.push(candidate);
+        }
+      }
+    }
+    p = Math.max(h, e) - 1;
+  }
+  return out;
+}
+
+/** Outside addresses written anywhere in `text` (see sweepText). */
+export function findTextUrls(text: string): string[] {
+  return sweepText(text, { seen: new Set(), truncated: false });
+}
+
+/**
+ * Host and path, normalised as isExternalUrl reads a URL: what the sweep compares. Entities are
+ * decoded and the value cut at a quote, angle bracket or space, so "x.png&quot;" in the raw text
+ * matches the x.png the structured scan read from the decoded attribute.
+ */
+function urlKey(raw: string): string {
+  const decoded = decodeEntities(raw);
+  const stop = decoded.search(/["'<>\s]/);
+  const cut = stop < 0 ? decoded : decoded.slice(0, stop);
+  const u = trimControls(cut.replace(/\\/g, "/"));
+  try {
+    const url = new URL(u.startsWith("//") ? `http:${u}` : u);
+    return `${url.hostname.toLowerCase()}${url.pathname}`;
+  } catch {
+    return u.toLowerCase();
+  }
+}
+
+/**
+ * The backstop: every outside address in the raw text, the entity-decoded text and (CSS and
+ * HTML) the CSS-unescaped text that the structured scan did not already report as a resource,
+ * link or redirect is a warning. Prose that mentions an address is a false positive to --force.
+ */
+function sweepFindings(file: string, text: string, reported: string[], css: boolean): Finding[] {
+  const known = new Set(reported.map(urlKey));
+  const state: SweepState = { seen: new Set(), truncated: false };
+  const out: Finding[] = [];
+  const views = [text, decodeEntities(text), ...(css ? [cssUnescape(text)] : [])];
+  for (const view of views) {
+    for (const url of sweepText(view, state)) {
+      const key = urlKey(url);
+      if (known.has(key)) continue;
+      known.add(key);
+      out.push({ level: "warn", kind: "external-url-in-text", file, detail: url });
+    }
+  }
+  if (state.truncated) {
+    out.push({ level: "warn", kind: "external-url-in-text", file, detail: `more than ${MAX_SWEEP_CANDIDATES} addresses; not all were checked` });
+  }
+  return out;
+}
+
 function trackerFindings(file: string, text: string): Finding[] {
   const lower = text.toLowerCase();
   const out: Finding[] = [];
@@ -366,24 +593,37 @@ function trackerFindings(file: string, text: string): Finding[] {
 
 function textFindings(file: string, text: string): Finding[] {
   const out: Finding[] = [];
-  const isHtml = HTML_EXT.test(file);
-  const isJs = JS_EXT.test(file);
-  if (isHtml) {
-    const { resources, links, redirects, unscannable } = extractHtmlUrls(text);
+  const external = (kind: FindingKind, urls: string[], level: Finding["level"] = "warn") => {
+    for (const url of urls) if (isExternalUrl(url)) out.push({ level, kind, file, detail: url });
+  };
+  if (HTML_EXT.test(file)) {
+    const { resources, links, redirects, unscannable } = extractHtmlUrls(text, { anyHref: XML_EXT.test(file) });
+    const css = htmlCssUrls(text);
     if (unscannable > 0) {
       out.push({ level: "warn", kind: "unscannable-tag", file, detail: `a tag is too long or malformed to check (${unscannable} found)` });
     }
-    for (const url of resources) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-resource", file, detail: url });
+    external("external-resource", resources);
     out.push(...trackerFindings(file, text));
-    for (const url of extractCssUrls(text)) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-resource", file, detail: url });
-    for (const url of redirects) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-redirect", file, detail: url });
-    for (const url of links) if (isExternalUrl(url)) out.push({ level: "info", kind: "external-link", file, detail: url });
+    external("external-resource", css);
+    external("external-redirect", redirects);
+    external("external-link", links, "info");
+    out.push(...sweepFindings(file, text, [...resources, ...css, ...redirects, ...links], true));
   } else if (CSS_EXT.test(file)) {
-    for (const url of extractCssUrls(text)) if (isExternalUrl(url)) out.push({ level: "warn", kind: "external-resource", file, detail: url });
-  } else if (isJs) {
+    const css = extractCssUrls(text);
+    external("external-resource", css);
+    out.push(...sweepFindings(file, text, css, true));
+  } else if (JS_EXT.test(file)) {
     out.push(...trackerFindings(file, text));
+    out.push(...sweepFindings(file, text, [], false));
   }
   return out;
+}
+
+/** UTF-16 with a byte order mark (FF FE little-endian, FE FF big-endian), else UTF-8 (its BOM is dropped). */
+export function decodeText(bytes: Uint8Array): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
+  return new TextDecoder().decode(bytes);
 }
 
 /**
@@ -443,14 +683,19 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
     }
     if (HTML_EXT.test(e.rel) || CSS_EXT.test(e.rel) || JS_EXT.test(e.rel)) {
       if (e.size > MAX_TEXT_BYTES) {
-        out.push({ level: "info", kind: "too-large", file: e.rel, detail: "too large to scan for external links" });
+        out.push({ level: "warn", kind: "too-large", file: e.rel, detail: "too large to scan for external links; check it by hand" });
         continue;
       }
-      out.push(...textFindings(e.rel, new TextDecoder().decode(await readListed(sys, root, e.rel, MAX_TEXT_BYTES))));
+      out.push(...textFindings(e.rel, decodeText(await readListed(sys, root, e.rel, MAX_TEXT_BYTES))));
     }
   }
   return out;
 }
+
+const WARN_NOTES: Partial<Record<FindingKind, string>> = {
+  "external-redirect": " (sends visitors off the Anyone network without a click)",
+  "external-url-in-text": " (an outside address appears in this file; check that nothing loads from it)",
+};
 
 export function blockingFindings(findings: Finding[]): Finding[] {
   return findings.filter((f) => f.level === "warn");
@@ -460,7 +705,7 @@ export function blockingFindings(findings: Finding[]): Finding[] {
 export function formatFindings(findings: Finding[]): string {
   const line = (f: Finding) =>
     f.level === "warn"
-      ? `  ! ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${f.kind === "external-redirect" ? " (sends visitors off the Anyone network without a click)" : ""}`
+      ? `  ! ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${WARN_NOTES[f.kind] ?? ""}`
       : `  i ${sanitizeLogLine(f.file)}: ${sanitizeLogLine(f.detail)}${f.kind === "external-link" ? " (visitors who click it leave the Anyone network)" : ""}`;
   return [...blockingFindings(findings), ...findings.filter((f) => f.level === "info")].map(line).join("\n");
 }

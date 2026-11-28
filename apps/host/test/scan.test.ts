@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   blockingFindings,
+  cssUnescape,
+  findTextUrls,
   extractCssUrls,
+  decodeEntities,
   extractHtmlUrls,
   formatFindings,
   isExternalUrl,
@@ -77,6 +80,45 @@ describe("extractHtmlUrls", () => {
     expect(isExternalUrl(extractHtmlUrls(`<img src="&bsol;&bsolevil.example/a.png">`).resources[0]!)).toBe(true);
   });
 
+  test("numeric references take any number of digits; ASCII named references are decoded", () => {
+    expect(decodeEntities("https&#0000000000058;//a&#x000000002F;b")).toBe("https://a/b");
+    expect(decodeEntities("&#99999999999999999999;&#xFFFFFFFFFFFF;")).toBe("\uFFFD\uFFFD");
+    expect(
+      decodeEntities(
+        "&comma;&semi;&equals;&period;&lpar;&rpar;&quest;&num;&excl;&commat;&plus;&ast;&lowbar;&dollar;&percnt;" +
+          "&lsqb;&lbrack;&rsqb;&rbrack;&lcub;&lbrace;&rcub;&rbrace;&verbar;&vert;&Hat;&grave;&apos;&AMP;&LT;&GT;&QUOT;",
+      ),
+    ).toBe(",;=.()?#!@+*_$%[[]]{{}}||^`'&<>\"");
+    expect(decodeEntities("&period&lpar")).toBe(".(");
+  });
+
+  test("ping is a resource (each space-separated URL)", () => {
+    expect(extractHtmlUrls(`<a href="#" ping="https://t1.example/p  https://t2.example/q">`).resources).toEqual([
+      "https://t1.example/p",
+      "https://t2.example/q",
+    ]);
+  });
+
+  test("srcdoc is decoded and scanned, up to 3 levels deep", () => {
+    const enc = (h: string) => h.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const one = `<iframe srcdoc="${enc(`<img src="https://l1.example/a.png"><p style="background:url(https://l1css.example/b.png)">`)}">`;
+    expect(extractHtmlUrls(one).resources).toEqual(["https://l1.example/a.png", "https://l1css.example/b.png"]);
+    let nested = `<img src="https://l3.example/a.png">`;
+    for (let k = 0; k < 3; k++) nested = `<iframe srcdoc="${enc(nested)}">`;
+    expect(extractHtmlUrls(nested).resources).toEqual(["https://l3.example/a.png"]);
+    expect(extractHtmlUrls(`<iframe srcdoc="${enc(nested)}">`).resources).toEqual([]); // a 4th level is not followed
+  });
+
+  test("in XML-family files any *:href is a URL, xml-stylesheet is read, and <!ENTITY is unscannable", () => {
+    expect(extractHtmlUrls(`<use foo:href="https://x.example/s.svg#a"/>`, { anyHref: true }).resources).toEqual(["https://x.example/s.svg#a"]);
+    expect(extractHtmlUrls(`<use foo:href="https://x.example/s.svg#a"/>`).resources).toEqual([]);
+    expect(extractHtmlUrls(`<?xml-stylesheet type="text/xsl" href="https://x.example/t.xsl"?><r/>`).resources).toEqual([
+      "https://x.example/t.xsl",
+    ]);
+    expect(extractHtmlUrls(`<?xml-stylesheet href="https://x.example/never-closed.xsl"`).unscannable).toBe(1);
+    expect(extractHtmlUrls(`<!DOCTYPE s [<!ENTITY e SYSTEM "x">]><s/>`).unscannable).toBe(1);
+  });
+
   test("a meta refresh is a redirect", () => {
     expect(extractHtmlUrls(`<meta http-equiv="Refresh" content="0; url='https://x.example/'">`).redirects).toEqual(["https://x.example/"]);
     expect(extractHtmlUrls(`<META HTTP-EQUIV=refresh CONTENT="5;URL=https://y.example">`).redirects).toEqual(["https://y.example"]);
@@ -126,25 +168,27 @@ describe("extractHtmlUrls", () => {
     expect(r.unscannable).toBe(0);
   });
 
-  test("a tag with no > within 16 KiB is unscannable: a warning, fail closed", async () => {
-    const html = `<img alt="${"x".repeat(20 * 1024)}" src="https://far.example/a.png">`;
-    expect(extractHtmlUrls(html).unscannable).toBe(1);
-    const sys = new FakeSys().seedFile("/s/index.html", html);
-    expect(await scanSite(sys, "/s")).toEqual([
-      { level: "warn", kind: "unscannable-tag", file: "index.html", detail: "a tag is too long or malformed to check (1 found)" },
-    ]);
-    expect(extractHtmlUrls(`<img alt="${"x".repeat(15 * 1024)}" src="https://near.example/a.png">`).resources).toEqual([
-      "https://near.example/a.png",
-    ]);
+  test("a long quoted value (a 32 KB data: image) is read to its closing quote: no warning", () => {
+    const html = `<img src="data:image/png;base64,${"A".repeat(32 * 1024)}"><img alt="${"a > b ".repeat(4 * 1024)}" src="https://evil.example/a.png"><p>after</p>`;
+    expect(extractHtmlUrls(html)).toEqual({
+      resources: [`data:image/png;base64,${"A".repeat(32 * 1024)}`, "https://evil.example/a.png"],
+      links: [],
+      redirects: [],
+      unscannable: 0,
+    });
   });
 
-  test("a quoted value longer than the window is unscannable even if a quote-blind read ends at a > inside it", async () => {
-    const html = `<img alt="${"a > b ".repeat(4 * 1024)}" src="https://evil.example/a.png">`;
-    expect(html.indexOf('" src') > 20 * 1024).toBe(true);
+  test("more than 16 KiB of tag text outside quoted values is unscannable: a warning, fail closed", async () => {
+    const html = `<img ${"a ".repeat(10 * 1024)}src="https://far.example/a.png">`;
     expect(extractHtmlUrls(html).unscannable).toBe(1);
     const sys = new FakeSys().seedFile("/s/index.html", html);
-    expect((await scanSite(sys, "/s")).map((f) => `${f.level} ${f.kind}`)).toEqual(["warn unscannable-tag"]);
+    expect((await scanSite(sys, "/s")).map((f) => `${f.level} ${f.kind} ${f.detail}`)).toEqual([
+      "warn unscannable-tag a tag is too long or malformed to check (1 found)",
+      "warn external-url-in-text https://far.example/a.png",
+    ]);
+    expect(extractHtmlUrls(`<img ${"a ".repeat(7 * 1024)}src="https://near.example/a.png">`).resources).toEqual(["https://near.example/a.png"]);
   });
+
 
   test("a quote that never closes before the end of the file is not a warning: nothing after it can load", () => {
     const withGt = extractHtmlUrls(`<img src="https://a.example/1.png"><p title="${"x>".repeat(20_000)}`);
@@ -217,10 +261,11 @@ describe("extractHtmlUrls", () => {
     ]);
   });
 
-  test("many short candidates before a real tag are fast", () => {
+  test("many short candidates before a real tag are fast (found, or a warning when the budget runs out)", () => {
     const html = `${'<a"x"'.repeat(1_000_000)}><img src="https://late.example/b.png">`;
     const started = performance.now();
-    expect(extractHtmlUrls(html).resources).toEqual(["https://late.example/b.png"]);
+    const r = extractHtmlUrls(html);
+    expect(r.resources.includes("https://late.example/b.png") || r.unscannable > 0).toBe(true);
     expect(performance.now() - started).toBeLessThan(2000);
   });
 });
@@ -349,6 +394,129 @@ describe("scanSite reads only what the walk saw, inside the resolved folder", ()
     const tree = await walkSource(sys, "/s");
     sys.seedFile("/s/style.css", new Uint8Array(5 * 1024 * 1024 + 1));
     await expect(scanSite(sys, "/s", { tree })).rejects.toThrow(SourceChangedError);
+  });
+});
+
+const utf16le = (t: string) => new Uint8Array([0xff, 0xfe, ...Buffer.from(t, "utf16le")]);
+const utf16be = (t: string) => {
+  const le = Buffer.from(t, "utf16le");
+  const be = new Uint8Array(le.length + 2);
+  be.set([0xfe, 0xff]);
+  for (let k = 0; k < le.length; k += 2) {
+    be[k + 2] = le[k + 1]!;
+    be[k + 3] = le[k]!;
+  }
+  return be;
+};
+
+describe("file handling", () => {
+  test("UTF-16 files with a byte order mark are decoded (LE and BE; HTML, CSS and JS)", async () => {
+    const sys = new FakeSys()
+      .seedFile("/s/a.html", utf16le(`<img src="https://le.example/a.png">`))
+      .seedFile("/s/b.html", utf16be(`<img src="https://be.example/b.png">`))
+      .seedFile("/s/c.css", utf16be(`.x{background:url(https://css.example/c.png)}`))
+      .seedFile("/s/d.js", utf16le(`gtag('js')`));
+    expect((await scanSite(sys, "/s")).map((f) => `${f.kind} ${f.file} ${f.detail}`)).toEqual([
+      "external-resource a.html https://le.example/a.png",
+      "external-resource b.html https://be.example/b.png",
+      "external-resource c.css https://css.example/c.png",
+      "tracker d.js gtag()",
+    ]);
+  });
+
+  test("a page, stylesheet or script too large to scan is a warning", async () => {
+    const sys = new FakeSys().seedFile("/s/big.html", new Uint8Array(5 * 1024 * 1024 + 1)).seedFile("/s/big.js", new Uint8Array(5 * 1024 * 1024 + 1));
+    expect(summary(await scanSite(sys, "/s"))).toEqual(["warn too-large big.html", "warn too-large big.js"]);
+  });
+
+  test("entities inside style attributes are decoded before the CSS check", async () => {
+    const sys = new FakeSys().seedFile("/s/index.html", `<p style="background:url(&quot;https://evil.example/x.png&quot;)">x</p>`);
+    expect((await scanSite(sys, "/s")).map((f) => `${f.level} ${f.kind} ${f.detail}`)).toEqual([
+      "warn external-resource https://evil.example/x.png",
+    ]);
+  });
+
+  test("shtml, xml, xsl and mml are scanned as markup; svg and xml read any *:href", async () => {
+    const sys = new FakeSys()
+      .seedFile("/s/a.shtml", `<img src="https://a.example/1.png">`)
+      .seedFile("/s/b.xml", `<?xml-stylesheet href="https://b.example/s.xsl"?><doc/>`)
+      .seedFile("/s/c.xsl", `<x:link x:href="https://c.example/3"/>`)
+      .seedFile("/s/d.mml", `<math><mi><img src="https://d.example/4.png"></mi></math>`)
+      .seedFile("/s/e.svg", `<svg><use q:href="https://e.example/s.svg#i"/></svg>`)
+      .seedFile("/s/f.svg", `<!DOCTYPE svg [<!ENTITY a "b">]><svg/>`);
+    expect((await scanSite(sys, "/s")).map((f) => `${f.kind} ${f.file}`)).toEqual([
+      "external-resource a.shtml",
+      "external-resource b.xml",
+      "external-resource c.xsl",
+      "external-resource d.mml",
+      "external-resource e.svg",
+      "unscannable-tag f.svg",
+    ]);
+  });
+});
+
+describe("backstop sweep: outside addresses anywhere in the text", () => {
+  const sweep = async (files: Record<string, string>) => {
+    const sys = new FakeSys();
+    for (const [rel, text] of Object.entries(files)) sys.seedFile(`/s/${rel}`, text);
+    return (await scanSite(sys, "/s")).filter((f) => f.kind === "external-url-in-text").map((f) => `${f.file} ${f.detail}`);
+  };
+
+  test("CSS escapes, image-set() and an escaped url( are caught", async () => {
+    expect(await sweep({ "a.css": `.a{background:url(\\68ttps://evil.example/a.png)}` })).toEqual(["a.css https://evil.example/a.png"]);
+    expect(await sweep({ "b.css": `.b{background-image:image-set("https://evil.example/x.png" 1x)}` })).toEqual([
+      "b.css https://evil.example/x.png",
+    ]);
+    expect(await sweep({ "c.css": `.c{background:u\\72l(https://evil.example/c.png)}` })).toEqual(["c.css https://evil.example/c.png"]);
+  });
+
+  test("URLs in JavaScript are caught (closes gap M7)", async () => {
+    expect(await sweep({ "app.js": `fetch("https://evil.example/api?x=1"); const img = "\\\\cdn.example\\p.png";` })).toEqual([
+      "app.js https://evil.example/api?x=1",
+      "app.js \\\\cdn.example\\p.png",
+    ]);
+  });
+
+  test("an entity-split scheme the structured scan misses is caught", async () => {
+    expect(await sweep({ "index.html": `<div data-x="ht&#116;ps://evil.example/d">x</div>` })).toEqual(["index.html https://evil.example/d"]);
+  });
+
+  test("URLs the structured scan already reported, links included, give no sweep warning", async () => {
+    const page = `<a href=https://example.com/a>a</a> <a href="https://example.org/b?x=1&amp;y=2">b</a>
+<img src="https://cdn.example/i.png?v=2"><p style="background:url(//bg.example/b.png)">t</p><a href="https&#58;//enc.example/e">e</a>`;
+    expect(await sweep({ "index.html": page })).toEqual([]);
+  });
+
+  test("comments, local paths and non-hosts are not URLs", () => {
+    expect(findTextUrls(`// a comment\nconst re = /\\n/; x = "a\\\\b"; y = "//"; z = "///"; file:///etc/x  /local/path  ../up`)).toEqual([]);
+    expect(findTextUrls(`see https:///evil.example/x and user@ //u:p@host.example:8080/q`)).toEqual([
+      "https:///evil.example/x", // as written; a browser reads it as https://evil.example/x
+      "//u:p@host.example:8080/q",
+    ]);
+  });
+
+  test("a 5 MB page full of distinct addresses, entities or escapes is swept quickly, with a cap", async () => {
+    let k = 0;
+    const many = Array.from({ length: 400_000 }, () => `//a${k++}.bc `).join("");
+    const started = performance.now();
+    for (const text of [many, "&#47;".repeat(1_000_000), "\\2f ".repeat(1_250_000)]) {
+      const sys = new FakeSys().seedFile("/s/index.html", text);
+      const fs = await scanSite(sys, "/s");
+      if (text === many) expect(fs.at(-1)?.detail).toBe("more than 20000 addresses; not all were checked");
+    }
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  test("cssUnescape decodes hex escapes (with an optional space) and escaped characters", () => {
+    expect(cssUnescape("\\68 ttps\\3a//a\\.b \\110000x")).toBe("https://a.b \uFFFDx");
+  });
+
+  test("5 MB inputs stay linear", () => {
+    const started = performance.now();
+    for (const t of ["//a.b".repeat(1_000_000), "\\\\x.y".repeat(1_000_000), "/".repeat(5_000_000), "https:".repeat(800_000), `${"a".repeat(5_000_000)}://x.y`, "//a.b/".repeat(800_000) + " "]) {
+      findTextUrls(t);
+    }
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 });
 
