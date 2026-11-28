@@ -290,6 +290,22 @@ describe("watchdog command", () => {
     expect(t2.logs[0]!.msg).toContain("not valid JSON");
   });
 
+  test("an unexpected error inside the run: an error log, exit 1, the lock released", async () => {
+    const sys = await stateSys();
+    const t = makeCtx({
+      sys,
+      anyone: {
+        probe: async () => ({ up: false, detail: "timeout" }),
+        networkCheck: async () => {
+          throw new Error("socket exploded");
+        },
+      },
+    });
+    expect(await watchdogCommand(t.ctx, parseArgs(["watchdog"]))).toBe(1);
+    expect(t.logs.at(-1)).toEqual({ level: "error", msg: "watchdog run failed: socket exploded" });
+    expect(await sys.exists(WATCHDOG_LOCK)).toBe(false);
+  });
+
   test("a state file that turns corrupt during the run: the save fails, an error log, exit 1", async () => {
     const sys = await stateSys();
     const t = makeCtx({

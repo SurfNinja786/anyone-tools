@@ -1,4 +1,4 @@
-import { alertWarning, newTopic, parseAlertServer, sendAlert, subscribeUrl, TEST_ALERT } from "../alerts";
+import { alertWarning, newTopic, parseAlertServer, sendAlert, subscribeUrl, TEST_ALERT, type AlertRoute } from "../alerts";
 import { confirm, UsageError, type Command } from "../cli";
 import { requireRoot, type Ctx } from "../context";
 import { loadState, TOPIC_PATTERN, updateState } from "../state";
@@ -10,8 +10,23 @@ const TEXT_NOTE =
   "One is sent only when the site stays down after a restart, at most once every 6 hours.";
 
 /** Shows the privacy warning, asks, and turns alerts on. Returns false when the owner says no. */
-export async function enableAlerts(ctx: Ctx, server: string, yes: boolean): Promise<boolean> {
-  const route = parseAlertServer(server); // validates --server before anything is shown or saved
+/** The form saved in state: https://host[:port] (the origin), or http://<address>.anyone. */
+function normalServer(route: AlertRoute): string {
+  return route.kind === "https" ? route.origin : `http://${route.host}`;
+}
+
+/** The saved form of a server already in state, or null when it no longer parses. */
+function savedServer(raw: string): string | null {
+  try {
+    return normalServer(parseAlertServer(raw));
+  } catch {
+    return null;
+  }
+}
+
+export async function enableAlerts(ctx: Ctx, rawServer: string, yes: boolean): Promise<boolean> {
+  const route = parseAlertServer(rawServer); // validates --server before anything is shown or saved
+  const server = normalServer(route);
   ctx.io.out(alertWarning(route) ?? SOCKS_NOTE);
   ctx.io.out(TEXT_NOTE);
   if (!(await confirm(ctx.io, "Turn alerts on?", { yes }))) {
@@ -20,7 +35,7 @@ export async function enableAlerts(ctx: Ctx, server: string, yes: boolean): Prom
   }
   // STATE_LOCK only around this save; the topic is kept when the server did not change.
   const { alerts } = await updateState(ctx.sys, (fresh) => {
-    const keepTopic = fresh.alerts.server === server && TOPIC_PATTERN.test(fresh.alerts.topic);
+    const keepTopic = savedServer(fresh.alerts.server) === server && TOPIC_PATTERN.test(fresh.alerts.topic);
     return { ...fresh, alerts: { enabled: true, server, topic: keepTopic ? fresh.alerts.topic : newTopic(ctx.random) } };
   });
   ctx.io.out(`Alerts are on. In the ntfy app, subscribe to: ${subscribeUrl(alerts)}`);

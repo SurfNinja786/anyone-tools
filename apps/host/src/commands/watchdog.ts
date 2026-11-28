@@ -3,7 +3,7 @@ import { describeError, type Command } from "../cli";
 import { requireRoot, type Ctx } from "../context";
 import { loadState, updateStateIfExists, type HostState } from "../state";
 import { restartUnit } from "../system/systemd";
-import { runWatchdog, withWatchdogLock } from "../watchdog";
+import { runWatchdog, withWatchdogLock, type WatchdogRun } from "../watchdog";
 
 /**
  * Run by anyone-host-watchdog.service every 10 minutes; logs go to the journal. One run at a time
@@ -28,20 +28,26 @@ async function runOnce(ctx: Ctx): Promise<number> {
     ctx.log("error", 'anyone-host is not set up (the state file has no site address); nothing to check. Run "anyone-host setup".');
     return 1;
   }
-  const run = await runWatchdog(
-    {
-      probe: () => ctx.anyone.probe(address),
-      networkCheck: () => ctx.anyone.networkCheck(),
-      restart: (u, ms) => restartUnit(ctx.sys, u, ms),
-      sleep: ctx.sleep,
-      now: () => ctx.sys.now(),
-      log: ctx.log,
-      // M2: "alerts off" during the run is respected. A missing file loads as defaults (alerts off).
-      alertsNow: () => loadState(ctx.sys),
-      alert: (alerts) => sendAlert(ctx.net, alerts, DOWN_ALERT),
-    },
-    state,
-  );
+  let run: WatchdogRun;
+  try {
+    run = await runWatchdog(
+      {
+        probe: () => ctx.anyone.probe(address),
+        networkCheck: () => ctx.anyone.networkCheck(),
+        restart: (u, ms) => restartUnit(ctx.sys, u, ms),
+        sleep: ctx.sleep,
+        now: () => ctx.sys.now(),
+        log: ctx.log,
+        // M2: "alerts off" during the run is respected. A missing file loads as defaults (alerts off).
+        alertsNow: () => loadState(ctx.sys),
+        alert: (alerts) => sendAlert(ctx.net, alerts, DOWN_ALERT),
+      },
+      state,
+    );
+  } catch (e) {
+    ctx.log("error", `watchdog run failed: ${describeError(e)}`);
+    return 1;
+  }
   let saved: HostState | null;
   try {
     saved = await updateStateIfExists(ctx.sys, (fresh) => ({

@@ -308,6 +308,17 @@ describe("alerts", () => {
     expect(s.topic).not.toBe(first);
   });
 
+  test("on --server stores the normalised server, and keeps the topic when only the spelling changed", async () => {
+    const t = makeCtx();
+    await alertsCommand(t.ctx, parseArgs(["alerts", "on", "--yes", "--server", " https://NTFY.Example.org:443/ "]));
+    const first = (await loadState(t.sys)).alerts;
+    expect(first.server).toBe("https://ntfy.example.org");
+    await alertsCommand(t.ctx, parseArgs(["alerts", "on", "--yes", "--server", "https://ntfy.example.org/"]));
+    expect((await loadState(t.sys)).alerts.topic).toBe(first.topic);
+    await alertsCommand(t.ctx, parseArgs(["alerts", "on", "--yes", "--server", `http://${LIVE_SIGNERS[1].toUpperCase()}/`]));
+    expect((await loadState(t.sys)).alerts.server).toBe(`http://${LIVE_SIGNERS[1]}`);
+  });
+
   test("on --server with a bad URL changes nothing", async () => {
     const t = makeCtx();
     await expect(alertsCommand(t.ctx, parseArgs(["alerts", "on", "--yes", "--server", "http://ntfy.example.org"]))).rejects.toThrow(/https/);

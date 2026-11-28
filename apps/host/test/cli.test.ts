@@ -31,6 +31,11 @@ describe("parseArgs", () => {
   test("-- ends option parsing", () => {
     expect(parseArgs(["publish", "--", "--weird-folder"]).args).toEqual(["--weird-folder"]);
   });
+  test("a value flag never takes a following option as its value; --x=value still may start with -", () => {
+    expect(() => parseArgs(["alerts", "on", "--server", "--yes"])).toThrow(/--server needs a value/);
+    expect(() => parseArgs(["setup", "--template", "-y"])).toThrow(/--template needs a value/);
+    expect(parseArgs(["setup", "--template=-odd"]).template).toBe("-odd");
+  });
   test("errors: unknown flag, missing value, value on a boolean flag", () => {
     expect(() => parseArgs(["setup", "--frobnicate"])).toThrow(UsageError);
     expect(() => parseArgs(["alerts", "on", "--server"])).toThrow(/needs a value/);
@@ -39,10 +44,11 @@ describe("parseArgs", () => {
 });
 
 describe("confirm and confirmTyped", () => {
-  test("--yes answers without prompting", async () => {
+  test("--yes answers without prompting, and says so", async () => {
     const t = makeCtx({ interactive: true });
     expect(await confirm(t.ctx.io, "Go?", { yes: true })).toBe(true);
     expect(t.asked).toEqual([]);
+    expect(t.out).toEqual(["Go? yes (--yes)"]);
   });
   test("y and yes are yes; anything else, or end of input, is no", async () => {
     const t = makeCtx({ interactive: true, answers: ["y", "YES", "n", ""] });
@@ -189,13 +195,15 @@ describe("terminalIO (injected streams)", () => {
     expect(s.errText()).toBe("bad\\x1b\n");
   });
 
-  test("end of input answers null", async () => {
+  test("end of input answers null, and so does every prompt after it", async () => {
     const s = streams();
     const io = terminalIO({ input: s.input, output: s.output, errOutput: s.errOut, interactive: true });
     const answer = io.prompt("Go? ");
     s.input.end();
     expect(await answer).toBeNull();
+    expect(await io.prompt("Again? ")).toBeNull();
     io.close();
+    expect(await io.prompt("After close? ")).toBeNull();
   });
 });
 
@@ -213,5 +221,16 @@ describe("Rollback", () => {
     expect(order).toEqual(["c", "a"]);
     expect(reports).toEqual(["could not undo b: stuck"]);
     expect(await rb.run(() => {})).toEqual([]); // cleared
+  });
+  test("reports an undo error the way runCli would (describeError)", async () => {
+    const rb = new Rollback();
+    rb.add("restart anon", async () => {
+      throw new ExecError("systemctl restart anon@default", 124, "", true, 120_000);
+    });
+    const reports: string[] = [];
+    await rb.run((m) => reports.push(m));
+    expect(reports).toEqual([
+      "could not undo restart anon: systemctl restart anon@default timed out after 120000 ms: no error output. It may still be running; wait a few minutes before trying again.",
+    ]);
   });
 });

@@ -75,7 +75,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
         break;
       case "--server":
       case "--template": {
-        const v = inline ?? argv[++i];
+        // A following option is never taken as the value ("--server --yes"); "--server=-x" may be.
+        const v = inline ?? (argv[i + 1]?.startsWith("-") ? undefined : argv[++i]);
         if (v === undefined || v === "") throw new UsageError(`${name} needs a value`);
         if (name === "--server") p.server = v;
         else p.template = v;
@@ -90,7 +91,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
 
 /** y/yes is yes. With `yes` it answers itself; without a terminal it refuses rather than guess. */
 export async function confirm(io: CliIO, question: string, opts: { yes: boolean; hint?: string }): Promise<boolean> {
-  if (opts.yes) return true;
+  if (opts.yes) {
+    io.out(`${question} yes (--yes)`);
+    return true;
+  }
   if (!io.interactive) {
     throw new UsageError(`"${question.trim()}" needs an answer: run this in a terminal, or ${opts.hint ?? "pass --yes"}`);
   }

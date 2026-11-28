@@ -77,13 +77,23 @@ export function terminalIO(
   const output = opts.output ?? process.stdout;
   const errOutput = opts.errOutput ?? process.stderr;
   let rl: Interface | null = null;
-  const reader = () => (rl ??= createInterface({ input, output, terminal: false }));
+  let closed = false; // once the input ends (or close()), every prompt answers null
+  const reader = () => {
+    if (!rl) {
+      rl = createInterface({ input, output, terminal: false });
+      rl.once("close", () => {
+        closed = true;
+      });
+    }
+    return rl;
+  };
   return {
     interactive: opts.interactive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
     out: (text) => void output.write(`${cleanLines(text)}\n`),
     err: (text) => void errOutput.write(`${cleanLines(text)}\n`),
     prompt: (question) =>
       new Promise((resolve) => {
+        if (closed) return resolve(null);
         const r = reader();
         let settled = false;
         const onClose = () => {
@@ -93,13 +103,20 @@ export function terminalIO(
           }
         };
         r.once("close", onClose);
-        r.question(cleanLines(question), (answer) => {
-          if (settled) return;
-          settled = true;
-          r.off("close", onClose);
-          resolve(answer.slice(0, MAX_ANSWER_CHARS));
-        });
+        try {
+          r.question(cleanLines(question), (answer) => {
+            if (settled) return;
+            settled = true;
+            r.off("close", onClose);
+            resolve(answer.slice(0, MAX_ANSWER_CHARS));
+          });
+        } catch {
+          onClose(); // closed underneath us (ERR_USE_AFTER_CLOSE)
+        }
       }),
-    close: () => rl?.close(),
+    close: () => {
+      closed = true;
+      rl?.close();
+    },
   };
 }
