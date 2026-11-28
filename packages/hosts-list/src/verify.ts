@@ -1,0 +1,52 @@
+import { ed25519 } from "@noble/curves/ed25519";
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
+import { isValidAddress, publicKeyFromAddress } from "./address";
+import { concat, utf8 } from "./bytes";
+import { HostsListError } from "./errors";
+import type { HostEntry, HostsDocument } from "./parse";
+
+export interface VerifiedHostsList {
+  published: Date;
+  validUntil: Date;
+  signer: string;
+  entries: HostEntry[];
+  dropped: HostEntry[];
+}
+
+const SIGNATURE_PREFIX = utf8("anyone-hosts-signature");
+
+export function verifyHostsDocument(
+  doc: HostsDocument,
+  opts: { pinnedSigners: readonly string[]; now: Date },
+): VerifiedHostsList {
+  if (!opts.pinnedSigners.includes(doc.signer)) {
+    throw new HostsListError("signer", `signer not pinned: ${doc.signer}`);
+  }
+  const publicKey = publicKeyFromAddress(doc.signer);
+  if (!publicKey) throw new HostsListError("signer", `signer address malformed: ${doc.signer}`);
+
+  if (bytesToHex(sha256(utf8(doc.mappingBlock))) !== doc.digestHex) {
+    throw new HostsListError("digest", "mapping block digest mismatch");
+  }
+
+  const message = concat(SIGNATURE_PREFIX, sha256(utf8(doc.signedRegion)));
+  let ok = false;
+  try {
+    ok = ed25519.verify(doc.signature, message, publicKey);
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new HostsListError("signature", "Ed25519 signature invalid");
+
+  if (doc.validUntil.getTime() <= opts.now.getTime()) {
+    throw new HostsListError("expired", `list expired at ${doc.validUntil.toISOString()}`);
+  }
+
+  const entries: HostEntry[] = [];
+  const dropped: HostEntry[] = [];
+  for (const e of doc.entries) {
+    (e.domain.endsWith(".anyone") && isValidAddress(e.address) ? entries : dropped).push(e);
+  }
+  return { published: doc.published, validUntil: doc.validUntil, signer: doc.signer, entries, dropped };
+}
