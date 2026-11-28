@@ -1,0 +1,130 @@
+import { PATHS } from "../paths";
+import { ExecError, readTextIfExists, run, type Sys, writeFileAtomic } from "../sys";
+
+export const DEFAULT_PORT = 8091;
+const PORT_SCAN = 100;
+
+export class NginxError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NginxError";
+  }
+}
+
+/**
+ * The one server block. It listens on 127.0.0.1 only: anon is the only client. No access log;
+ * hidden-service visitors all arrive from 127.0.0.1, but request paths and times are still not kept.
+ */
+export function nginxSiteConfig(port: number): string {
+  return `# Managed by anyone-host. Serves your .anyone site to anon on this machine only.
+server {
+    listen 127.0.0.1:${port};
+    server_name _;
+    root ${PATHS.currentLink};
+    index index.html;
+
+    server_tokens off;
+    access_log off;
+    log_not_found off;
+
+    add_header Referrer-Policy "no-referrer" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    # Never serve dotfiles (.git, .env, editor backups). A plain 404 doesn't reveal they exist.
+    location ~ /\\. { return 404; }
+
+    location / { try_files $uri $uri/ =404; }
+}
+`;
+}
+
+/** The port in state (it is ours), else the first free port from 8091. */
+export async function choosePort(statePort: number | null, inUse: (port: number) => Promise<boolean>): Promise<number> {
+  if (statePort !== null) return statePort;
+  for (let p = DEFAULT_PORT; p < DEFAULT_PORT + PORT_SCAN; p++) {
+    if (!(await inUse(p))) return p;
+  }
+  throw new NginxError(`no free port between ${DEFAULT_PORT} and ${DEFAULT_PORT + PORT_SCAN - 1} on 127.0.0.1`);
+}
+
+/** True when sites-enabled/default is the stock link to sites-available/default. */
+export async function defaultSiteEnabled(sys: Sys): Promise<boolean> {
+  if ((await sys.stat(PATHS.nginxDefaultEnabled))?.type !== "symlink") return false;
+  const target = await sys.readlink(PATHS.nginxDefaultEnabled);
+  return target === PATHS.nginxDefaultAvailable || target === "../sites-available/default";
+}
+
+export interface NginxUndo {
+  /** Our config before this run (null: there was none). */
+  previousConfig: string | null;
+  createdLink: boolean;
+  disabledDefault: boolean;
+}
+
+async function testAndReload(sys: Sys): Promise<void> {
+  try {
+    await run(sys, "nginx", ["-t"]);
+  } catch (e) {
+    throw new NginxError(`nginx rejected the config: ${e instanceof ExecError ? e.message : String(e)}`);
+  }
+  await run(sys, "systemctl", ["reload-or-restart", "nginx"]);
+}
+
+export async function installNginxSite(sys: Sys, port: number, opts: { disableDefault: boolean }): Promise<NginxUndo> {
+  const undo: NginxUndo = {
+    previousConfig: await readTextIfExists(sys, PATHS.nginxSiteAvailable),
+    createdLink: false,
+    disabledDefault: false,
+  };
+  try {
+    await sys.mkdir("/etc/nginx/sites-available", 0o755);
+    await sys.mkdir("/etc/nginx/sites-enabled", 0o755);
+    await writeFileAtomic(sys, PATHS.nginxSiteAvailable, nginxSiteConfig(port), 0o644);
+    if (!(await sys.exists(PATHS.nginxSiteEnabled))) {
+      await sys.symlink(PATHS.nginxSiteAvailable, PATHS.nginxSiteEnabled);
+      undo.createdLink = true;
+    }
+    if (opts.disableDefault && (await defaultSiteEnabled(sys))) {
+      await sys.rm(PATHS.nginxDefaultEnabled);
+      undo.disabledDefault = true;
+    }
+    await sys.mkdir(PATHS.webRoot, 0o755);
+    await sys.mkdir(PATHS.releasesDir, 0o755);
+    try {
+      await run(sys, "nginx", ["-t"]);
+    } catch (e) {
+      throw new NginxError(`nginx rejected the config: ${e instanceof ExecError ? e.message : String(e)}`);
+    }
+    await run(sys, "systemctl", ["enable", "nginx"]);
+    await run(sys, "systemctl", ["reload-or-restart", "nginx"]);
+    return undo;
+  } catch (e) {
+    await undoFiles(sys, undo).catch(() => {}); // keep the original error
+    throw e;
+  }
+}
+
+async function undoFiles(sys: Sys, undo: NginxUndo): Promise<void> {
+  if (undo.previousConfig === null) await sys.rm(PATHS.nginxSiteAvailable);
+  else await writeFileAtomic(sys, PATHS.nginxSiteAvailable, undo.previousConfig, 0o644);
+  if (undo.createdLink) await sys.rm(PATHS.nginxSiteEnabled);
+  if (undo.disabledDefault && !(await sys.exists(PATHS.nginxDefaultEnabled))) {
+    await sys.symlink(PATHS.nginxDefaultAvailable, PATHS.nginxDefaultEnabled);
+  }
+}
+
+/** Setup rollback: put files back as they were, then reload nginx if its config is valid. */
+export async function undoNginx(sys: Sys, undo: NginxUndo): Promise<void> {
+  await undoFiles(sys, undo);
+  await testAndReload(sys).catch(() => {});
+}
+
+/** Uninstall: remove our site; turn the stock default site back on if setup turned it off. */
+export async function removeNginxSite(sys: Sys, opts: { restoreDefault: boolean }): Promise<void> {
+  await sys.rm(PATHS.nginxSiteEnabled);
+  await sys.rm(PATHS.nginxSiteAvailable);
+  if (opts.restoreDefault && (await sys.exists(PATHS.nginxDefaultAvailable)) && !(await sys.exists(PATHS.nginxDefaultEnabled))) {
+    await sys.symlink(PATHS.nginxDefaultAvailable, PATHS.nginxDefaultEnabled);
+  }
+  await testAndReload(sys);
+}
