@@ -21,7 +21,11 @@ export interface ExecOptions {
   env?: Record<string, string>;
   /** Written to the child's stdin. */
   input?: string;
-  /** Deadline for the whole run, output included. Default 10 minutes. */
+  /**
+   * Deadline for the whole run, output included. Default 10 minutes. On expiry only the direct
+   * child gets SIGTERM, then SIGKILL; descendants are not killed and may keep running. Output that
+   * a descendant keeps open is read for at most 2 s after the direct child exits.
+   */
   timeoutMs?: number;
 }
 

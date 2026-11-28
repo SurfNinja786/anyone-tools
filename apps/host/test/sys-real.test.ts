@@ -42,6 +42,18 @@ describe("realSys", () => {
     expect(r).toMatchObject({ code: 124, timedOut: true });
   });
 
+  test("exec returns the real exit code soon after the child exits, even if a grandchild holds the pipe", async () => {
+    const started = Date.now();
+    const r = await realSys.exec("sh", ["-c", "sleep 4 & echo hi"], { timeoutMs: 10_000 });
+    expect(Date.now() - started).toBeLessThan(3500);
+    expect(r).toEqual({ code: 0, stdout: "hi\n", stderr: "", timedOut: false });
+  });
+
+  test("a child killed by a signal returns 128 + the signal number", async () => {
+    expect(await realSys.exec("sh", ["-c", "kill -TERM $$"])).toMatchObject({ code: 143, timedOut: false });
+    expect(await realSys.exec("sh", ["-c", "kill -KILL $$"])).toMatchObject({ code: 137, timedOut: false });
+  });
+
   test("exec sends SIGKILL to a child that ignores SIGTERM", async () => {
     const sys = createRealSys({ killGraceMs: 300 });
     const started = Date.now();

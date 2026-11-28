@@ -122,7 +122,8 @@ export function validateState(v: unknown): HostState {
 /**
  * Top-level keys loadState did not recognise (written by a newer version). Kept on the loaded
  * object under a symbol, so `{ ...state, x }` carries them along and saveState writes them back,
- * while JSON.stringify and HostState never see them.
+ * while JSON.stringify and HostState never see them. Only top-level keys are kept: unknown keys
+ * nested inside `alerts` or `lastCheck` are dropped by validateState and lost on the next save.
  */
 const UNKNOWN_KEYS = Symbol("anyone-host.unknownStateKeys");
 const KNOWN_KEYS = new Set(Object.keys(defaultState()));

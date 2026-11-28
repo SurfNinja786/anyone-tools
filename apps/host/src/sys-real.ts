@@ -1,5 +1,6 @@
 import { constants, lstatSync, unlinkSync, type Stats } from "node:fs";
 import { lchown, link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
 import { posix } from "node:path";
 import { isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type Sys } from "./sys";
 
@@ -282,6 +283,8 @@ async function mkdirExact(path: string, mode: number): Promise<void> {
 const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
 /** After SIGTERM, a child that is still running gets SIGKILL this much later. */
 const DEFAULT_KILL_GRACE_MS = 5_000;
+/** A grandchild left running may hold the pipes open; we stop reading this long after exit. */
+const DEFAULT_DRAIN_GRACE_MS = 2_000;
 /** Cap on each of stdout and stderr; the rest is read and dropped so the child never blocks. */
 export const MAX_EXEC_OUTPUT_BYTES = 1 << 20;
 export const EXEC_TRUNCATED_MARKER = `\n[anyone-host: output truncated at ${MAX_EXEC_OUTPUT_BYTES} bytes]\n`;
@@ -346,6 +349,8 @@ function collect(stream: ReadableStream<Uint8Array>, cap: number) {
 export interface RealSysOptions {
   /** SIGTERM to SIGKILL delay after a timeout. Default 5 s; tests shorten it. */
   killGraceMs?: number;
+  /** How long output may keep arriving after the child itself exits. Default 2 s. */
+  drainGraceMs?: number;
 }
 
 function spawn(cmd: string, args: string[], opts: ExecOptions) {
@@ -369,36 +374,48 @@ async function exec(cmd: string, args: string[], opts: ExecOptions, cfg: Require
   }
   const out = collect(proc.stdout, MAX_EXEC_OUTPUT_BYTES);
   const err = collect(proc.stderr, MAX_EXEC_OUTPUT_BYTES);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), opts.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS)));
-  // The deadline covers the reads too: a background grandchild can hold the pipes open after exit.
-  const finished = Promise.all([out.done, err.done, proc.exited]).then(() => "done" as const);
-  const winner = await Promise.race([finished, deadline]);
-  clearTimeout(timer);
-  if (winner === "done") return { code: proc.exitCode ?? 1, stdout: out.text(), stderr: err.text(), timedOut: false };
-
-  const kill = (sig: "SIGTERM" | "SIGKILL") => {
-    try {
-      proc.kill(sig);
-    } catch {
-      // already gone
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  let settled = false;
+  const after = <T>(ms: number, value: T) =>
+    new Promise<T>((r) => {
+      if (!settled) timers.push(setTimeout(() => r(value), ms)); // none once we have returned
+    });
+  try {
+    // The deadline covers the reads too: a background grandchild can hold the pipes open after exit.
+    const finished = Promise.all([out.done, err.done, proc.exited]).then(() => "done" as const);
+    // Once the child itself has exited, its output gets DRAIN_GRACE_MS more, then the readers stop.
+    const drained = proc.exited.then(() => after(cfg.drainGraceMs, "drained" as const));
+    const winner = await Promise.race([finished, drained, after(opts.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, "timeout" as const)]);
+    if (winner !== "timeout") {
+      if (winner === "drained") await Promise.all([out.cancel(), err.cancel()]);
+      return { code: exitCodeOf(proc), stdout: out.text(), stderr: err.text(), timedOut: false };
     }
-  };
-  kill("SIGTERM");
-  await Promise.all([out.cancel(), err.cancel()]);
-  let killer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    proc.exited,
-    new Promise<void>((r) => {
-      killer = setTimeout(() => {
-        kill("SIGKILL");
-        r();
-      }, cfg.killGraceMs);
-    }),
-  ]);
-  clearTimeout(killer);
-  await Promise.race([proc.exited, Bun.sleep(1_000)]); // SIGKILL is prompt; never hang on a stuck child
-  return { code: 124, stdout: out.text(), stderr: err.text(), timedOut: true };
+
+    const kill = (sig: "SIGTERM" | "SIGKILL") => {
+      try {
+        proc.kill(sig);
+      } catch {
+        // already gone
+      }
+    };
+    kill("SIGTERM"); // the direct child only; descendants are not killed
+    await Promise.all([out.cancel(), err.cancel()]);
+    if ((await Promise.race([proc.exited.then(() => "exited" as const), after(cfg.killGraceMs, "late" as const)])) === "late") {
+      kill("SIGKILL");
+      await Promise.race([proc.exited, after(1_000, null)]); // SIGKILL is prompt; never hang on a stuck child
+    }
+    return { code: 124, stdout: out.text(), stderr: err.text(), timedOut: true };
+  } finally {
+    settled = true;
+    for (const t of timers) clearTimeout(t); // no stray timer keeps the CLI alive
+  }
+}
+
+/** The exit code, or 128 + the signal number for a child killed by a signal, as a shell reports it. */
+function exitCodeOf(proc: { exitCode: number | null; signalCode: string | null }): number {
+  if (proc.exitCode !== null) return proc.exitCode;
+  const n = proc.signalCode ? (osConstants.signals as Record<string, number | undefined>)[proc.signalCode] : undefined;
+  return n !== undefined ? 128 + n : 1;
 }
 
 function fileType(s: Stats): FileInfo["type"] {
@@ -409,7 +426,10 @@ function fileType(s: Stats): FileInfo["type"] {
 }
 
 export function createRealSys(options: RealSysOptions = {}): Sys {
-  const cfg: Required<RealSysOptions> = { killGraceMs: options.killGraceMs ?? DEFAULT_KILL_GRACE_MS };
+  const cfg: Required<RealSysOptions> = {
+    killGraceMs: options.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+    drainGraceMs: options.drainGraceMs ?? DEFAULT_DRAIN_GRACE_MS,
+  };
   return { ...fsSys, exec: (cmd, args, opts = {}) => exec(cmd, args, opts, cfg) };
 }
 
