@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { asSourceChanged, SourceChangedError, symlinkTargetAllowed, walkSource, walkTree, WalkError } from "../src/site/walk";
+import { asSourceChanged, dotAncestor, SourceChangedError, symlinkTargetAllowed, walkSource, walkTree, WalkError } from "../src/site/walk";
 import { FakeSys } from "./helpers/fake-sys";
 
 const tree = () =>
@@ -37,6 +37,25 @@ describe("walkTree", () => {
   test("stops at the depth limit", async () => {
     const sys = new FakeSys().seedFile("/s/a/b/c/d.txt", "x");
     await expect(walkTree(sys, "/s", { maxFiles: 100, maxBytes: 100, maxDepth: 2 })).rejects.toThrow(WalkError);
+  });
+});
+
+describe("dot entries", () => {
+  test("a dot folder is listed but not entered, and dot files do not count toward the size limit", async () => {
+    const sys = new FakeSys().seedFile("/s/index.html", "x").seedFile("/s/.env", new Uint8Array(100)).seedFile("/s/a/.cache/big", "y");
+    for (let i = 0; i < 30; i++) sys.seedFile(`/s/.git/objects/${i}`, "z");
+    expect(await walkTree(sys, "/s", { maxFiles: 10, maxBytes: 10, maxDepth: 10 })).toEqual([
+      { rel: ".env", kind: "file", size: 100 },
+      { rel: ".git", kind: "dir", size: 0 },
+      { rel: "a", kind: "dir", size: 0 },
+      { rel: "a/.cache", kind: "dir", size: 0 },
+      { rel: "index.html", kind: "file", size: 1 },
+    ]);
+  });
+  test("dotAncestor is the shortest prefix whose last segment starts with a dot", () => {
+    expect(dotAncestor("a/.b/c/.d")).toBe("a/.b");
+    expect(dotAncestor(".env")).toBe(".env");
+    expect(dotAncestor("a/b.c")).toBeNull();
   });
 });
 

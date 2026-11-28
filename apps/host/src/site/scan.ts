@@ -2,7 +2,7 @@ import { sanitizeLogLine } from "@anyone-tools/common";
 import { posix } from "node:path";
 import type { Sys } from "../sys";
 import { imageHasGps, MAX_IMAGE_BYTES } from "./exif";
-import { asSourceChanged, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
+import { asSourceChanged, dotAncestor, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
 
 export type FindingKind =
   | "external-resource"
@@ -152,13 +152,6 @@ function textFindings(file: string, text: string): Finding[] {
     out.push(...trackerFindings(file, text));
   }
   return out;
-}
-
-/** The shortest path prefix whose last segment starts with ".", or null. */
-function dotAncestor(rel: string): string | null {
-  const parts = rel.split("/");
-  const i = parts.findIndex((p) => p.startsWith("."));
-  return i < 0 ? null : parts.slice(0, i + 1).join("/");
 }
 
 /**

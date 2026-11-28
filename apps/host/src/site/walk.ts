@@ -72,9 +72,16 @@ export async function walkSource(sys: Sys, src: string, limits: WalkLimits = DEF
   return { root, entries: await walkTree(sys, root, limits) };
 }
 
+/** The shortest path prefix whose last segment starts with ".", or null. Such entries are never published. */
+export function dotAncestor(rel: string): string | null {
+  const parts = rel.split("/");
+  const i = parts.findIndex((p) => p.startsWith("."));
+  return i < 0 ? null : parts.slice(0, i + 1).join("/");
+}
+
 /**
  * Every entry under `root`, depth-first in sorted order. Never follows symlinks; `root` itself must
- * be a real folder (pass the resolved root from walkSource).
+ * be a real folder (pass the resolved root from walkSource). A dot folder is listed but not entered.
  */
 export async function walkTree(sys: Sys, root: string, limits: WalkLimits = DEFAULT_LIMITS): Promise<WalkEntry[]> {
   const info = await sys.stat(root);
@@ -89,11 +96,12 @@ export async function walkTree(sys: Sys, root: string, limits: WalkLimits = DEFA
       const st = await sys.stat(abs);
       if (!st) continue; // vanished while walking
       if (out.length >= limits.maxFiles) throw new WalkError(`${root} has more than ${limits.maxFiles} entries`);
+      const hidden = name.startsWith(".");
       if (st.type === "dir") {
         out.push({ rel, kind: "dir", size: 0 });
-        await visit(rel, depth + 1);
+        if (!hidden) await visit(rel, depth + 1); // dot folders (.git) are never published: listed for the scanner, not entered
       } else if (st.type === "file") {
-        bytes += st.size;
+        if (!hidden) bytes += st.size; // dot files are never published, so they do not count toward the size limit
         if (bytes > limits.maxBytes) throw new WalkError(`${root} is larger than ${limits.maxBytes} bytes`);
         out.push({ rel, kind: "file", size: st.size });
       } else if (st.type === "symlink") {

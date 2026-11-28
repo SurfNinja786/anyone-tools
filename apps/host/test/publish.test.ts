@@ -156,6 +156,23 @@ describe("publishSite", () => {
     expect(await sys.exists(PATHS.webRoot)).toBe(false);
   });
 
+  test("never copies dot files or dot folders, and a huge .git does not block the publish", async () => {
+    const sys = src()
+      .seedFile("/home/me/site/.env", "SECRET=1")
+      .seedFile("/home/me/site/img/.thumbs/x.png", "t")
+      .seedLink("/home/me/site/.link", "/etc/shadow");
+    for (let i = 0; i < 30_000; i++) sys.seedFile(`/home/me/site/.git/objects/${i}`, "o");
+    const r = await publishSite(sys, "/home/me/site", { now: T0 });
+    expect(r.files).toBe(2);
+    const rel = `${PATHS.releasesDir}/${r.id}`;
+    expect(sys.paths().filter((p) => p.startsWith(`${rel}/`))).toEqual([
+      `${rel}/img`,
+      `${rel}/img/a.png`,
+      `${rel}/img/same.png`,
+      `${rel}/index.html`,
+    ]);
+  });
+
   test("never prunes folders that do not look like releases", async () => {
     const sys = src().seedDir(`${PATHS.releasesDir}/keep-me`);
     for (let i = 0; i < 4; i++) await publishSite(sys, "/home/me/site", { now: T0 + i * 1000 });

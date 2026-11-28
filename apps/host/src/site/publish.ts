@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import { withHostLock } from "../locks";
 import { PATHS, PUBLISH_LOCK } from "../paths";
 import type { Sys } from "../sys";
-import { asSourceChanged, SourceChangedError, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
+import { asSourceChanged, dotAncestor, SourceChangedError, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
 
 export const KEEP_RELEASES = 3;
 const RELEASE_ID = /^\d{8}T\d{6}Z(?:-\d{1,3})?$/;
@@ -36,7 +36,7 @@ export function releaseId(now: number): string {
  * published is exactly what was scanned; `src` is then unused. Every file is copied from the
  * resolved root with copyFileNoFollow(…, { within: root }): a file or parent folder swapped for a
  * symlink after the walk, or a file whose size changed, is a SourceChangedError, and nothing is
- * published. The copy, the swap and the pruning run under PUBLISH_LOCK.
+ * published. Dot files and folders are skipped. The copy, the swap and the pruning run under PUBLISH_LOCK.
  */
 export async function publishSite(
   sys: Sys,
@@ -46,7 +46,10 @@ export async function publishSite(
   const webRoot = opts.webRoot ?? PATHS.webRoot;
   const releases = posix.join(webRoot, "releases");
   const current = posix.join(webRoot, "current");
-  const { root, entries } = opts.tree ?? (await walkSource(sys, src, opts.limits));
+  const tree = opts.tree ?? (await walkSource(sys, src, opts.limits));
+  const root = tree.root;
+  // Dot files and folders (.env, .git) are never copied into the world-readable release.
+  const entries = tree.entries.filter((e) => dotAncestor(e.rel) === null);
 
   const escaping = entries.filter((e) => e.kind === "symlink" && !symlinkTargetAllowed(e.target ?? ""));
   if (escaping.length > 0) {
