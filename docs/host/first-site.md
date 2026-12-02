@@ -47,9 +47,10 @@ After that it works through six numbered steps:
    (you kept your keys when you uninstalled, restored them from a backup, or ran setup before),
    setup re-uses it and says:
 
-   > Re-using your existing address: the network may still hand out the old copy of your site's record for 10–15 minutes, so it can take that long to become reachable.
+   > Re-using your existing address: the network may still hand out the old copy of your site's record, so it can take a few minutes; anyone-host refreshes the record while waiting.
 
-   It then waits up to 15 minutes instead of 5. Setup asks what to show next:
+   It then waits up to 15 minutes instead of 5, and asks anon (at most once a minute) to fetch
+   your site's record again, so the old copy does not linger. Setup asks what to show next:
    - `personal`: a one-page personal site
    - `blog`: a home page and one post
    - `links`: a page of links

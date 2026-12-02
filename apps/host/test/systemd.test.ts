@@ -30,6 +30,8 @@ describe("unit files", () => {
       `ReadWritePaths=${PATHS.stateDir}`,
       // Final review I1: nginx -t opens nginx's log files for writing; "-" ignores a missing folder.
       "ReadWritePaths=-/var/log/nginx",
+      // E2E run 2: the descriptor refresh connects to anon's control socket /run/anon/control.
+      "ReadWritePaths=-/run/anon",
       "RuntimeDirectory=anyone-host",
       "RuntimeDirectoryMode=0700",
       "RuntimeDirectoryPreserve=yes",
@@ -55,7 +57,8 @@ describe("unit files", () => {
     expect(posix.dirname(STATE_LOCK)).toBe(RUN_DIR);
     expect(posix.dirname(PUBLISH_LOCK)).toBe(RUN_DIR);
     expect(RUN_DIR).toBe("/run/anyone-host"); // RuntimeDirectory=anyone-host
-    expect(watchdogServiceUnit()).not.toMatch(/ReadWritePaths=.*\/run/);
+    // The only writable path under /run is anon's socket folder; the locks use RuntimeDirectory=.
+    expect(watchdogServiceUnit().match(/^ReadWritePaths=.*\/run.*$/gm)).toEqual(["ReadWritePaths=-/run/anon"]);
   });
   test("the timer runs every 10 minutes", () => {
     const t = watchdogTimerUnit();

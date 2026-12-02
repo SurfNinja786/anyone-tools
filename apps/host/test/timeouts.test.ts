@@ -9,6 +9,7 @@ import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { ALERT_ATTEMPTS, HTTPS_TIMEOUT_MS, SOCKS_TIMEOUT_MS } from "../src/alerts";
 import { DEFAULT_KILL_GRACE_MS, DEFAULT_LOCK_TIMEOUT_MS } from "../src/sys";
 import { PROBE_ATTEMPTS, RECHECK_DELAY_MS, RESTART_UNITS } from "../src/watchdog";
+import { REFRESH_SETTLE_MS, REFRESH_TIMEOUT_MS } from "../src/system/anon-control";
 import { LIST_TIMEOUT_MS, SITE_TIMEOUT_MS, SOCKS_CHECK_TIMEOUT_MS } from "../src/wire";
 import { FakeSys } from "./helpers/fake-sys";
 
@@ -79,16 +80,18 @@ describe("explicit short timeouts", () => {
     const execOverrun = DEFAULT_KILL_GRACE_MS + 1000;
     const sum =
       PROBE_ATTEMPTS * SITE_TIMEOUT_MS + // site check, one retry
+      REFRESH_TIMEOUT_MS + REFRESH_SETTLE_MS + SITE_TIMEOUT_MS + // descriptor refresh, its settle wait, one more check
       SOCKS_CHECK_TIMEOUT_MS + // local client: anon's SOCKS port
       TIMEOUTS.systemctlQuery + execOverrun + // local client: systemctl is-active anon@default
       LIVE_SIGNERS.length * LIST_TIMEOUT_MS + // hosts list, each signer in turn
       RESTART_UNITS.reduce((t, u) => t + u.checkTimeoutMs + execOverrun + u.timeoutMs + execOverrun, 0) + // check, then restart: anon@default, then nginx
       RECHECK_DELAY_MS + // wait before the re-check
+      REFRESH_TIMEOUT_MS + REFRESH_SETTLE_MS + // descriptor refresh after the restart, its settle wait
       PROBE_ATTEMPTS * SITE_TIMEOUT_MS + // re-check, one retry
       ALERT_ATTEMPTS * Math.max(HTTPS_TIMEOUT_MS, SOCKS_TIMEOUT_MS) + // alert, one retry
       DEFAULT_LOCK_TIMEOUT_MS; // STATE_LOCK wait for the final save
     expect(sum).toBe(WATCHDOG_WORST_CASE_MS);
-    expect(WATCHDOG_WORST_CASE_MS).toBe(928_000);
+    expect(WATCHDOG_WORST_CASE_MS).toBe(1_018_000);
     expect(DEFAULT_KILL_GRACE_MS).toBe(5_000);
   });
 });

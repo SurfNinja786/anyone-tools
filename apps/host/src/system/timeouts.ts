@@ -50,6 +50,8 @@ export const APT_LOCK_RETRY_MS = 10_000;
  * watchdog.ts and alerts.ts; test/timeouts.test.ts rebuilds this sum from those constants). An exec
  * that hits its deadline gets SIGTERM, then SIGKILL 5 s later, then about 1 s more: 6 s overrun.
  *   site check, one retry              2 × 60 s  = 120 s
+ *   descriptor refresh (control socket)             5 s
+ *   its settle wait, then one more check  10 + 60 s =  70 s
  *   local client: SOCKS port connect                3 s
  *   local client: systemctl is-active    15 + 6 s =  21 s
  *   hosts list, 3 signers in turn      3 × 30 s  =  90 s
@@ -58,13 +60,14 @@ export const APT_LOCK_RETRY_MS = 10_000;
  *   nginx -t before it                   30 + 6 s =  36 s
  *   restart nginx                        90 + 6 s =  96 s
  *   wait before the re-check                       120 s
+ *   descriptor refresh, its settle wait   5 + 10 s =  15 s
  *   re-check, one retry                2 × 60 s  = 120 s
  *   alert (SOCKS, one retry)           2 × 60 s  = 120 s
  *   STATE_LOCK wait for the save                    10 s
- *   total                                          928 s (15 min 28 s)
+ *   total                                         1018 s (16 min 58 s)
  * The unit's TimeoutStartSec is 20 min, so a slow run is never killed half-way through a save. A
  * oneshot that is still running is not started again by the timer, and WATCHDOG_LOCK stops a
  * manual run from overlapping it.
  */
-export const WATCHDOG_WORST_CASE_MS = (120 + 3 + 21 + 90 + 66 + 126 + 36 + 96 + 120 + 120 + 120 + 10) * 1000;
+export const WATCHDOG_WORST_CASE_MS = (120 + 5 + 70 + 3 + 21 + 90 + 66 + 126 + 36 + 96 + 120 + 15 + 120 + 120 + 10) * 1000;
 export const WATCHDOG_TIMEOUT_START_MIN = 20;

@@ -52,6 +52,7 @@ async function runOnce(ctx: Ctx): Promise<number> {
     run = await runWatchdog(
       {
         probe: () => ctx.anyone.probe(address),
+        refresh: () => ctx.anyone.refreshDescriptor(address),
         networkCheck: () => ctx.anyone.networkCheck(),
         restart: (u, ms) => restartUnit(ctx.sys, u, ms),
         checkConfig: (u, ms) => configProblem(ctx.sys, u, ms),

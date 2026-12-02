@@ -93,7 +93,9 @@ describe("owner guides", () => {
 
   test("first-site.md quotes the kept-keys note, and keys.md explains the slower first visit after a restore", () => {
     contains(read("first-site.md"), KEPT_KEYS_NOTE);
-    expect(flat(read("keys.md"))).toContain("10 to 15 minutes to become reachable");
+    expect(flat(read("keys.md"))).toContain("can take a few minutes to become reachable");
+    expect(flat(read("keys.md"))).toContain("asks anon to fetch the record again");
+    expect(KEPT_KEYS_NOTE).toContain("anyone-host refreshes the record while waiting");
     expect(KEPT_KEYS_NOTE).toContain("Re-using your existing address");
   });
 
@@ -147,6 +149,14 @@ describe("owner guides", () => {
     const quoted = [...t.matchAll(/^\| "([^"]+)"/gm), ...t.matchAll(/^\s*- \*\*"([^"]+)"\*\*/gm)].map((m) => m[1]!);
     expect(quoted.length).toBeGreaterThan(20);
     for (const q of quoted) if (!src.includes(q)) throw new Error(`troubleshooting.md quotes "${q}", which is not in apps/host/src or install.sh`);
+  });
+
+  test("troubleshooting.md explains the stale-descriptor refresh (E2E run 2)", () => {
+    const t = flat(read("troubleshooting.md"));
+    expect(t).toContain("## An old copy of the site's record");
+    expect(t).toContain("HSFETCH");
+    expect(t).toContain(PATHS.anonControlSocket);
+    expect(t).toContain("after refreshing its descriptor");
   });
 
   test("troubleshooting.md explains the 226/NAMESPACE line of status", () => {

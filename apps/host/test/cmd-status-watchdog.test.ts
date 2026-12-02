@@ -11,6 +11,7 @@ import { nginxSiteConfig } from "../src/system/nginx";
 import { SETUP_RERUN_HINT, staleSettings, watchdogServiceUnit, watchdogTimerUnit } from "../src/system/systemd";
 import { TIMEOUTS } from "../src/system/timeouts";
 import { RECHECK_DELAY_MS } from "../src/watchdog";
+import { REFRESH_SETTLE_MS } from "../src/system/anon-control";
 import { fakeNet } from "./helpers/fake-net";
 import { makeCtx } from "./helpers/ctx";
 import { FakeSys } from "./helpers/fake-sys";
@@ -93,6 +94,59 @@ describe("status", () => {
     expect(t.out[3]).toBe("Name:      mysite.anyone (could not fetch the hosts list: every signer unreachable)");
     expect(t.out[4]).toBe("Watchdog:  has not run yet");
     expect(t.out[6]).toBe("Alerts:    on (https://ntfy.sh)");
+  });
+
+  test("down, then a descriptor refresh, then up: reported up, exit 0, no network check", async () => {
+    const probes = [false, true];
+    const calls: string[] = [];
+    const sleeps: number[] = [];
+    const t = makeCtx({
+      sys: await stateSys(),
+      sleep: async (ms) => void sleeps.push(ms),
+      anyone: {
+        probe: async () => {
+          const up = probes.shift() ?? false;
+          calls.push(up ? "probe:up" : "probe:down");
+          return up ? { up, detail: "HTTP 200 in 700 ms" } : { up, detail: "Proxy connection timed out" };
+        },
+        refreshDescriptor: async (a) => (calls.push(`refresh:${a}`), { ok: true, detail: "asked anon to fetch the site's descriptor again" }),
+        networkCheck: async () => {
+          throw new Error("not needed: the refresh fixed it");
+        },
+      },
+    });
+    expect(await statusCommand(t.ctx, parseArgs(["status"]))).toBe(0);
+    expect(calls).toEqual(["probe:down", `refresh:${ADDRESS}`, "probe:up"]);
+    expect(sleeps).toEqual([REFRESH_SETTLE_MS]);
+    expect(t.out[1]).toBe("Site:      up (HTTP 200 in 700 ms, checked through the Anyone network, after refreshing its descriptor)");
+  });
+
+  test("down, refresh, still down: the second check's detail is reported", async () => {
+    const details = ["first timeout", "second timeout"];
+    let probes = 0;
+    const t = makeCtx({
+      sys: await stateSys(),
+      anyone: {
+        probe: async () => (probes++, { up: false, detail: details.shift() ?? "?" }),
+        refreshDescriptor: async () => ({ ok: true, detail: "ok" }),
+      },
+    });
+    expect(await statusCommand(t.ctx, parseArgs(["status"]))).toBe(1);
+    expect(probes).toBe(2);
+    expect(t.out[1]).toBe("Site:      DOWN (second timeout, checked through the Anyone network)");
+  });
+
+  test("down and the refresh not available: one probe only", async () => {
+    let probes = 0;
+    const t = makeCtx({
+      sys: await stateSys(),
+      anyone: {
+        probe: async () => (probes++, { up: false, detail: "timeout" }),
+        refreshDescriptor: async () => ({ ok: false, detail: "not available: /run/anon/control (ENOENT)" }),
+      },
+    });
+    expect(await statusCommand(t.ctx, parseArgs(["status"]))).toBe(1);
+    expect(probes).toBe(1);
   });
 
   test("the network unreachable: could not check, not DOWN", async () => {

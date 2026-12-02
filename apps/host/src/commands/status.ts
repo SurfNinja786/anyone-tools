@@ -2,6 +2,7 @@ import type { Command } from "../cli";
 import { requireRoot } from "../context";
 import { checkName } from "../name/uns";
 import { loadState } from "../state";
+import { REFRESH_SETTLE_MS } from "../system/anon-control";
 import { ANON_UNIT, isActive, SETUP_RERUN_HINT, staleSettings, unitLastExit, WATCHDOG_SERVICE, WATCHDOG_TIMER } from "../system/systemd";
 
 /** The timer runs every 10 minutes, so a result older than this means runs are missing. */
@@ -26,8 +27,18 @@ export const statusCommand: Command = async (ctx) => {
     return 1;
   }
   ctx.io.out("Checking through the Anyone network (this can take a minute)…");
-  const probe = await ctx.anyone.probe(state.address);
-  let site = `up (${probe.detail}, checked through the Anyone network)`;
+  let probe = await ctx.anyone.probe(state.address);
+  let refreshed = false;
+  if (!probe.up) {
+    // anon may hold a stale copy of the site's descriptor (E2E run 2): ask it to fetch a new one, then look again.
+    const r = await ctx.anyone.refreshDescriptor(state.address);
+    if (r.ok) {
+      await ctx.sleep(REFRESH_SETTLE_MS);
+      probe = await ctx.anyone.probe(state.address);
+      refreshed = probe.up;
+    }
+  }
+  let site = `up (${probe.detail}, checked through the Anyone network${refreshed ? ", after refreshing its descriptor" : ""})`;
   if (!probe.up) {
     // Tell "the site is down" apart from "this server cannot reach the network to check".
     const net = await ctx.anyone.networkCheck();

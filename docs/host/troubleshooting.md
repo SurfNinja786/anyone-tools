@@ -16,8 +16,12 @@ It checks your site through the Anyone network, like a visitor would, so it can 
 - `could not check (the Anyone network is not reachable from this server: ...)`: your server
   cannot reach the Anyone network right now, so nobody can say whether the site works. Usually
   this is the server's internet connection or the network itself; wait and try again.
-- `DOWN (...)`: the network works, but your site does not answer. Wait 10 minutes (the watchdog
-  repairs it on its own), then see "Site: DOWN" below.
+- `up (..., after refreshing its descriptor)`: the first check failed because anon on this
+  server held an old copy of your site's record; anyone-host asked it to fetch a new one, and the
+  second check worked. Nothing to do. See "An old copy of the site's record" below.
+- `DOWN (...)`: the network works, but your site does not answer, even after asking anon to fetch
+  your site's record again. Wait 10 minutes (the watchdog repairs it on its own), then see
+  "Site: DOWN" below.
 
 **`Name:`** see [naming](naming.md).
 
@@ -50,6 +54,10 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
    The lines you may see:
 
    - **"site up"**: all fine at that check.
+   - **"descriptor refresh"**: the first check failed, so the watchdog asked anon to fetch your
+     site's record again. **"site up after refreshing its descriptor"** means that was all it
+     took: nothing was restarted. "not available" means anon's control socket was missing (anon
+     stopped, or an older anon package); the watchdog then goes on as before.
    - **"network issue"**: your server could not reach the Anyone network, so it did nothing. If
      `anon@default` runs, the problem is usually the network; wait.
    - **"but the network is fine"**: your site did not answer, though the network works. The
@@ -95,6 +103,21 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
        journalctl -u anon@default -n 50
        journalctl -u nginx -n 50
 
+## An old copy of the site's record
+
+Your site's record (its descriptor) tells visitors how to reach it. anon on your server is also
+how anyone-host checks your site, and it keeps a copy of that record. When anon restarts with the
+same address (setup run again, keys restored, or a watchdog restart), it can fetch the record
+before the network has the new one, and keep that old copy. Every check then fails, although the
+site itself is fine. On anon 0.4.10.2 this lasted half an hour and more.
+
+So before anyone-host calls the site down, it asks anon to fetch the record again, over anon's
+control socket `/run/anon/control` (the `HSFETCH` command). Setup does it while it waits (at most
+once a minute), `status` once before it reports DOWN, and the watchdog once before it restarts
+anything, and again after a restart. The setup line **"asked anon to fetch your site's record
+again"** and the watchdog line **"descriptor refresh"** are this. If it says **"not available"**,
+anon's control socket is missing: check `systemctl status anon@default`.
+
 ## Setup messages
 
 | Message | What it means and what to do |
@@ -123,8 +146,9 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
 | "exists but is not anyone-host's link" | Same, for the link in `/etc/nginx/sites-enabled/`. |
 | "no free port between" | Ports 8091 and up are all taken on this machine. Free one. |
 | "anon did not create" | anon did not start with your site within 2 minutes. Read `journalctl -u anon@default -n 50`. |
-| "Waiting for a watchdog check in progress to finish" | A watchdog check was running. Setup (or uninstall) waits for it, up to 16 minutes, so the two never change anon at the same time. Leave it running. |
-| "Not reachable yet after" | After 5 minutes: normal on a slow network, publishing a new site on the Anyone network can take a while. After 15 minutes, with "Your address was re-used": setup found your existing keys (kept by uninstall, restored from a backup, or a second run of setup), and the network can keep handing out the old copy of your site's record for 10–15 minutes. Either way, check later with `status`. |
+| "Waiting for a watchdog check in progress to finish" | A watchdog check was running. Setup (or uninstall) waits for it, up to 17 minutes, so the two never change anon at the same time. Leave it running. |
+| "Not reachable yet after" | After 5 minutes: normal on a slow network, publishing a new site on the Anyone network can take a while. After 15 minutes, with "Your address was re-used": setup found your existing keys (kept by uninstall, restored from a backup, or a second run of setup), and the network can keep handing out the old copy of your site's record for a while, although setup asks anon to fetch it again as it waits. Either way, check later with `status`, which asks again too. |
+| "could not ask anon to fetch your site's record again" | Setup could not reach anon's control socket (`/run/anon/control`), so it waits without refreshing your site's record. The reason follows in brackets. Usually harmless; if your site does not become reachable, see "An old copy of the site's record". |
 | "is not valid JSON" | The settings file `/etc/anyone-host/config.json` is damaged. Move it away (`sudo mv /etc/anyone-host/config.json /root/`) and run `sudo anyone-host setup` again. Your address is kept: it lives in the keys, not in that file. |
 | "another anyone-host command is running" | Two anyone-host commands overlapped. Try again in a moment. |
 
