@@ -112,7 +112,8 @@ Some things to know about the folder:
 
 `publish` checks your files before it copies them. It prints one line per finding:
 
-    ! index.html: https://fonts.example.com/font.css
+    ! index.html: https://fonts.example.com/font.css (loads from outside the Anyone network)
+    ! index.html: googletagmanager.com (known tracker)
     i links.html: https://example.org/ (visitors who click it leave the Anyone network)
 
 Lines marked `!` are **warnings**: nothing is published until you fix them or add `--force`.
@@ -125,8 +126,8 @@ hide where it loads things from. Review pages you did not write yourself.
 
 | What you see after the file name | What it means | What to do |
 |---|---|---|
-| A web address, such as `https://cdn.example.com/x.js` | The page loads a file (picture, script, style, font) from the normal internet. That site sees every visitor's request, and when it happened, and can track them. | Download the file into your folder and link to it there. |
-| A tracker name, such as `googletagmanager.com` or `gtag()` | An analytics or advertising script that follows your visitors. | Remove the script. |
+| A web address, then "(loads from outside the Anyone network)" | The page loads a file (picture, script, style, font) from the normal internet. That site sees every visitor's request, and when it happened, and can track them. | Download the file into your folder and link to it there. |
+| A tracker name, such as `googletagmanager.com` or `gtag()`, then "(known tracker)" | An analytics or advertising script that follows your visitors. | Remove the script. |
 | A web address, then "(sends visitors off the Anyone network without a click)" | The page sends visitors to an outside site by itself (a `<meta http-equiv="refresh">`). | Remove the redirect, or make it a normal link. |
 | A web address, then "(an outside address appears in this file; check that nothing loads from it)" | An outside address is written somewhere the checker could not classify: inside a script, in escaped text, or in plain prose. | If it is only text (for example "see https://..."), it is harmless: use `--force`. If a script loads it, remove that. |
 | "more than 20000 addresses; not all were checked" | The file has too many addresses to check them all. | Check the file by hand. |

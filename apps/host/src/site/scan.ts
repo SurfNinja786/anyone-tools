@@ -39,6 +39,8 @@ export const FINDING_TEXT = {
   gps: "has GPS location data: it can show where the photo was taken",
   imageUnreadable: "its metadata could not be read; check it for location data",
   textTooLarge: "too large to scan for external links; check it by hand",
+  resourceNote: "loads from outside the Anyone network",
+  trackerNote: "known tracker",
   redirectNote: "sends visitors off the Anyone network without a click",
   textUrlNote: "an outside address appears in this file; check that nothing loads from it",
   linkNote: "visitors who click it leave the Anyone network",
@@ -825,7 +827,13 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
   return out;
 }
 
+/**
+ * The reason printed after a warning whose detail is only an address or a name. The other
+ * warnings' details already say why.
+ */
 const WARN_NOTES: Partial<Record<FindingKind, string>> = {
+  "external-resource": ` (${FINDING_TEXT.resourceNote})`,
+  tracker: ` (${FINDING_TEXT.trackerNote})`,
   "external-redirect": ` (${FINDING_TEXT.redirectNote})`,
   "external-url-in-text": ` (${FINDING_TEXT.textUrlNote})`,
 };
