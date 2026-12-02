@@ -20,6 +20,30 @@ export const DELETE_WORDS = "delete my keys";
  */
 export const ANONRC_KEPT_BACKUP = "/var/backups/anonrc.anyone-host.bak";
 
+export const BACKUP_QUESTION =
+  "Save a backup of your site keys first? Enter a full path (such as /root/anyone-site-keys.tar), or press Enter to skip: ";
+/** Shown before the backup question is asked a second (last) time. */
+export const BACKUP_NOT_ABSOLUTE = "Give a full path that starts with /, or press Enter (or type n) to skip.";
+const SKIP_WORDS = new Set(["", "n", "no", "skip"]);
+
+/**
+ * Asks where to save a key backup. Enter, n, no and skip (any case) skip it; anything else must
+ * be an absolute path (a bare "n" once became /root/n). Another answer is asked again once, then
+ * the backup is skipped, saying so. Returns the path, or "" to skip.
+ */
+async function askBackupFile(ctx: Ctx): Promise<string> {
+  for (let attempt = 1; ; attempt++) {
+    const a = ((await ctx.io.prompt(BACKUP_QUESTION)) ?? "").trim();
+    if (SKIP_WORDS.has(a.toLowerCase())) return "";
+    if (a.startsWith("/")) return a;
+    if (attempt >= 2) {
+      ctx.io.out(`No backup saved: "${a.slice(0, 200)}" is not a full path. Make one later with: sudo anyone-host backup-keys /root/anyone-site-keys.tar`);
+      return "";
+    }
+    ctx.io.out(BACKUP_NOT_ABSOLUTE);
+  }
+}
+
 /** Written when anon rejected anonrc without our block, so a re-run does not restart anon either (B6). */
 const ANONRC_REJECTED_MARKER = `${PATHS.stateDir}/anonrc-rejected`;
 const SETUP_HINT = ' Fix it, or move it away and run "anyone-host setup" again.';
@@ -81,7 +105,7 @@ export const uninstallCommand: Command = async (ctx, args) => {
   let backupFile = "";
   let deleteKeys = false;
   if (haveKeys && ctx.io.interactive) {
-    backupFile = ((await ctx.io.prompt("Save a backup of your site keys first? Enter a file path, or press Enter to skip: ")) ?? "").trim();
+    backupFile = await askBackupFile(ctx);
     ctx.io.out(
       `Your site keys in ${PATHS.hsDir} ARE your address${state.address ? ` (${state.address})` : ""}. ` +
         "Without them, or a backup, that address is gone for good. Keeping them lets a later setup bring the same address back.",

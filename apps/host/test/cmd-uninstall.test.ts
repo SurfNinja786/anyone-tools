@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { WATCHDOG_WAIT_NOTE } from "../src/watchdog";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { parseArgs } from "../src/cli";
-import { ANONRC_KEPT_BACKUP, uninstallCommand } from "../src/commands/uninstall";
+import { ANONRC_KEPT_BACKUP, BACKUP_NOT_ABSOLUTE, BACKUP_QUESTION, uninstallCommand } from "../src/commands/uninstall";
 import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
 import { defaultState, saveState } from "../src/state";
 import { mergeAnonrc, VERIFY_ARGS } from "../src/system/anonrc";
@@ -310,6 +310,63 @@ describe("uninstall", () => {
     expect(sys.commands()[0]).toMatch(new RegExp(`^tar -C /var/lib/anon -cf ${PATHS.stateTmpDir}/keys-\\d+-[0-9a-f-]{36}\\.tar anyone-site$`));
     expect(sys.text("/root/keys.tar")).toBe("");
     expect(await sys.exists(PATHS.hsDir)).toBe(true);
+  });
+
+  describe("the backup answer (E2E run 1: \"n\" was saved as /root/n)", () => {
+    /** Runs uninstall with these answers to the backup question, keeping the keys. */
+    const answer = async (...backup: string[]) => {
+      const sys = await installed();
+      const t = makeCtx({ sys, interactive: true, answers: ["y", ...backup, "n"] });
+      expect(await uninstallCommand(t.ctx, parseArgs(["uninstall"]))).toBe(0);
+      return { sys, t, tars: sys.commands().filter((c) => c.startsWith("tar ")) };
+    };
+
+    test("the question says a full path is needed", async () => {
+      const { t } = await answer("");
+      expect(t.asked[1]).toBe(BACKUP_QUESTION);
+      expect(BACKUP_QUESTION).toContain("full path");
+      expect(BACKUP_QUESTION).toContain("press Enter to skip");
+    });
+
+    for (const word of ["n", "N", "no", "No", "NO", "skip", "Skip", "  n  "]) {
+      test(`"${word}" skips the backup without asking again`, async () => {
+        const { sys, t, tars } = await answer(word);
+        expect(tars).toEqual([]);
+        expect(await sys.exists(`/root/${word.trim()}`)).toBe(false);
+        expect(t.asked.filter((q) => q === BACKUP_QUESTION)).toHaveLength(1);
+        expect(t.asked[2]).toContain("Delete the site keys?");
+      });
+    }
+
+    test("an absolute path is used", async () => {
+      const { sys, tars } = await answer("/root/keys.tar");
+      expect(tars).toHaveLength(1);
+      expect(await sys.exists("/root/keys.tar")).toBe(true);
+    });
+
+    test("a relative path is asked again once, then a full path is used", async () => {
+      const { sys, t, tars } = await answer("keys.tar", "/root/keys.tar");
+      expect(t.out.join("\n")).toContain(BACKUP_NOT_ABSOLUTE);
+      expect(t.asked.filter((q) => q === BACKUP_QUESTION)).toHaveLength(2);
+      expect(tars).toHaveLength(1);
+      expect(await sys.exists("/root/keys.tar")).toBe(true);
+      expect(await sys.exists("/root/keys.tar.tar")).toBe(false);
+    });
+
+    test("a relative path asked again can be skipped with n", async () => {
+      const { tars, t } = await answer("keys.tar", "n");
+      expect(tars).toEqual([]);
+      expect(t.out.join("\n")).not.toContain("No backup saved");
+    });
+
+    test("two answers that are not full paths: no backup, and it says so", async () => {
+      const { sys, t, tars } = await answer("keys.tar", "~/keys.tar");
+      expect(tars).toEqual([]);
+      expect(t.asked.filter((q) => q === BACKUP_QUESTION)).toHaveLength(2);
+      expect(t.out.join("\n")).toContain('No backup saved: "~/keys.tar" is not a full path');
+      expect(await sys.exists("/root/keys.tar")).toBe(false);
+      expect(await sys.exists(PATHS.hsDir)).toBe(true); // kept: the owner answered no to deleting
+    });
   });
 
   test("a backup that fails stops the uninstall before any change", async () => {

@@ -76,6 +76,8 @@ describe("owner guides", () => {
   test("uninstall.md shows the exact words to type and where a rejected anonrc is kept", () => {
     const u = read("uninstall.md");
     expect(u).toContain(DELETE_WORDS);
+    expect(u).toContain("full path that starts with `/`");
+    for (const w of ["`n`", "`no`", "`skip`"]) expect(u).toContain(w);
     expect(u).toContain(ANONRC_KEPT_BACKUP);
     for (const p of [PATHS.aptSource, PATHS.aptKey]) expect(u).toContain(p);
     expect(u).toContain("anon anon/terms");
