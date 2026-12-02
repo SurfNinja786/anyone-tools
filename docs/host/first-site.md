@@ -43,7 +43,13 @@ After that it works through six numbered steps:
 5. **Installing the watchdog.** A small timer checks your site every 10 minutes, through the
    Anyone network like a real visitor, and repairs it if needed.
 6. **Your site.** Setup waits until your site can be reached through the Anyone network (usually
-   1 to 3 minutes, at most 5), then asks what to show:
+   1 to 3 minutes, at most 5), then asks what to show. If this server already had an address
+   (you kept your keys when you uninstalled, restored them from a backup, or ran setup before),
+   setup re-uses it and says:
+
+   > Re-using your existing address: the network may still hand out the old copy of your site's record for 10–15 minutes, so it can take that long to become reachable.
+
+   It then waits up to 15 minutes instead of 5. Setup asks what to show next:
    - `personal`: a one-page personal site
    - `blog`: a home page and one post
    - `links`: a page of links

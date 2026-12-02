@@ -124,7 +124,7 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
 | "no free port between" | Ports 8091 and up are all taken on this machine. Free one. |
 | "anon did not create" | anon did not start with your site within 2 minutes. Read `journalctl -u anon@default -n 50`. |
 | "Waiting for a watchdog check in progress to finish" | A watchdog check was running. Setup (or uninstall) waits for it, up to 16 minutes, so the two never change anon at the same time. Leave it running. |
-| "Not reachable yet after 5 minutes" | Normal on a slow network: publishing a new site on the Anyone network can take a while. Check later with `status`. |
+| "Not reachable yet after" | After 5 minutes: normal on a slow network, publishing a new site on the Anyone network can take a while. After 15 minutes, with "Your address was re-used": setup found your existing keys (kept by uninstall, restored from a backup, or a second run of setup), and the network can keep handing out the old copy of your site's record for 10–15 minutes. Either way, check later with `status`. |
 | "is not valid JSON" | The settings file `/etc/anyone-host/config.json` is damaged. Move it away (`sudo mv /etc/anyone-host/config.json /root/`) and run `sudo anyone-host setup` again. Your address is kept: it lives in the keys, not in that file. |
 | "another anyone-host command is running" | Two anyone-host commands overlapped. Try again in a moment. |
 
