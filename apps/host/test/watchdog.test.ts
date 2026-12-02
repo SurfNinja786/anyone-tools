@@ -528,3 +528,74 @@ describe("runWatchdog: config check before each restart (final review I1)", () =
     expect(w.checks).toEqual([]);
   });
 });
+
+describe("runWatchdog: the log says restarting only when a restart happens (E2E run 1)", () => {
+  const DOWN = "site down (timeout after 60000ms)";
+  const restarts = (events: string[]) => events.filter((e) => e.startsWith("restart:"));
+  const claimsRestart = (msg: string) => /(?:^|; )restarting /.test(msg);
+  const decision = (logs: { level: LogLevel; msg: string }[]) => logs.filter((l) => l.msg.startsWith(DOWN) || l.msg.startsWith("the hosts list"));
+
+  test("a restart: one warning names the units restarted", async () => {
+    const w = world({ probes: DOWN4 });
+    await runWatchdog(w.deps, st({ alerts: OFF }));
+    expect(decision(w.logs)).toEqual([{ level: "warn", msg: `${DOWN} but the network is fine; restarting anon and nginx` }]);
+  });
+
+  test("the backoff skips it: one warning says not restarting yet, and why", async () => {
+    const w = world({ probes: DOWN4 });
+    await runWatchdog(w.deps, st({ alerts: OFF, lastRestartAt: NOW - MIN, restartBackoffMs: RESTART_BACKOFF_INITIAL_MS }));
+    expect(decision(w.logs)).toEqual([
+      { level: "warn", msg: `${DOWN} but the network is fine; not restarting yet: the last restart was 1 min ago (wait is now 30 min)` },
+    ]);
+    expect(w.logs.some((l) => claimsRestart(l.msg))).toBe(false);
+  });
+
+  test("a local fault inside the backoff says not restarting yet", async () => {
+    const w = world({ probes: DOWN4, network: "local" });
+    await runWatchdog(w.deps, st({ alerts: OFF, lastRestartAt: NOW - 5 * MIN, restartBackoffMs: 60 * MIN }));
+    expect(decision(w.logs)).toEqual([
+      {
+        level: "warn",
+        msg: `${DOWN} and the local anon client is at fault (anon@default is failed); not restarting yet: the last restart was 5 min ago (wait is now 60 min)`,
+      },
+    ]);
+  });
+
+  test("a long network streak inside the backoff says not restarting yet", async () => {
+    const w = world({ probes: DOWN4, network: "network" });
+    await runWatchdog(w.deps, st({ alerts: OFF, networkStreak: NETWORK_STREAK_LIMIT, lastRestartAt: NOW - 2 * MIN, restartBackoffMs: 30 * MIN }));
+    expect(decision(w.logs)).toEqual([
+      {
+        level: "warn",
+        msg:
+          `the hosts list has been unreachable for ${NETWORK_STREAK_LIMIT + 1} runs in a row (every signer unreachable); ` +
+          "treating it as a local client fault; not restarting yet: the last restart was 2 min ago (wait is now 30 min)",
+      },
+    ]);
+    expect(w.logs.some((l) => claimsRestart(l.msg))).toBe(false);
+  });
+
+  test("one config invalid: the line names only the unit restarted", async () => {
+    const w = world({ probes: DOWN4, badConfig: { nginx: "nginx -t failed: unknown directive" } });
+    await runWatchdog(w.deps, st({ alerts: OFF }));
+    expect(decision(w.logs)).toEqual([{ level: "warn", msg: `${DOWN} but the network is fine; restarting anon` }]);
+  });
+
+  test("both configs invalid: one warning says nothing is restarted", async () => {
+    const w = world({ probes: DOWN4, badConfig: { "anon@default": "bad", nginx: "bad" } });
+    await runWatchdog(w.deps, st({ alerts: OFF }));
+    expect(restarts(w.events)).toEqual([]);
+    expect(decision(w.logs)).toEqual([
+      { level: "warn", msg: `${DOWN} but the network is fine; not restarting: the config of anon and nginx is invalid` },
+    ]);
+    expect(w.logs.some((l) => claimsRestart(l.msg))).toBe(false);
+  });
+
+  test("the only unit's config invalid (local fault): says not restarting", async () => {
+    const w = world({ probes: DOWN4, network: "local", badConfig: { "anon@default": "anon rejected anonrc" } });
+    await runWatchdog(w.deps, st({ alerts: OFF }));
+    expect(decision(w.logs)).toEqual([
+      { level: "warn", msg: `${DOWN} and the local anon client is at fault (anon@default is failed); not restarting: the config of anon is invalid` },
+    ]);
+  });
+});

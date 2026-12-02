@@ -52,20 +52,25 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
    - **"site up"**: all fine at that check.
    - **"network issue"**: your server could not reach the Anyone network, so it did nothing. If
      `anon@default` runs, the problem is usually the network; wait.
-   - **"but the network is fine; restarting"**: your site did not answer, so it restarted anon
-     and nginx.
+   - **"but the network is fine"**: your site did not answer, though the network works. The
+     line ends with what the watchdog did: "restarting anon and nginx" (only the ones whose
+     settings passed the check, see below), or one of the "not restarting" reasons below.
    - **"the local anon client is at fault"**: anon on this server was stopped or not accepting
-     connections, so it restarted anon.
-   - **"treating it as a local client fault and restarting anon"**: the network looked down for
-     an hour, so it restarted anon in case the fault is on this server after all.
-   - **"not restarting: the last restart was"**: it restarted recently, so it waits (30 minutes
-     at first, doubling up to 4 hours while restarts do not help). This stops a broken site from
-     being restarted over and over.
+     connections, so it restarts anon. The line ends the same way.
+   - **"treating it as a local client fault"**: the network looked down for an hour, so it
+     restarts anon in case the fault is on this server after all. The line ends the same way.
+   - **"not restarting yet: the last restart was"**: it restarted recently, so it waits (30
+     minutes at first, doubling up to 4 hours while restarts do not help). The line ends with how
+     long ago that was and the current wait, for example "the last restart was 1 min ago (wait
+     is now 30 min)". This stops a broken site from being restarted over and over. Right after
+     setup this is normal: setup counts as a restart.
    - **"config invalid, not restarting"**: before restarting anon or nginx, the watchdog checks
      its settings files, and these were rejected. A restart would have stopped that program for
      good (for nginx: every site on this machine), so it left it running and did not restart it.
      The reason follows in the line. Check by hand with `sudo nginx -t`, or for anon with
-     `journalctl -u anon@default -n 50`, fix the file, then wait for the next check.
+     `journalctl -u anon@default -n 50`, fix the file, then wait for the next check. When no
+     program could be restarted, the next line says **"not restarting: the config of"** and
+     names them.
    - **"site recovered"**: it fixed itself.
    - **"still down after restarting"**: the restart did not help. Look at the anon and nginx
      logs below.
