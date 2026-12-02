@@ -13,6 +13,9 @@ export const PATHS = {
   /** Extra anon@<name> instances (anon-generator); anyone-host does not check their configs. */
   anonInstancesDir: "/etc/anon/instances",
   anonDataDir: "/var/lib/anon",
+  /** anon's control socket and its auth cookie (the package defaults: ControlSocket, cookie auth). */
+  anonControlSocket: "/run/anon/control",
+  anonControlCookie: "/run/anon/control.authcookie",
   hsDir: "/var/lib/anon/anyone-site",
   hsHostname: "/var/lib/anon/anyone-site/hostname",
   aptKey: "/etc/apt/trusted.gpg.d/anon.asc",
