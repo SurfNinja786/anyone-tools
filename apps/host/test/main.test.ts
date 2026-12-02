@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { parseArgs, runCli } from "../src/cli";
 import { COMMANDS } from "../src/commands";
 import { updateCommand } from "../src/commands/update";
-import { crashOnce, flushThenExit, parseSudoUid, type Ctx } from "../src/context";
+import { crashOnce, flushThenExit, installBrokenPipeExit, isBrokenPipe, parseSudoUid, type Ctx } from "../src/context";
 import { VERSION } from "../src/version";
 import { makeCtx } from "./helpers/ctx";
 
@@ -104,6 +104,26 @@ describe("main.ts (subprocess)", () => {
       expect(r.code).toBe(1);
       expect(r.err).toContain("needs root");
     }
+  });
+});
+
+describe("broken pipe (E2E run 1: `status | head`)", () => {
+  test("isBrokenPipe matches EPIPE only", () => {
+    expect(isBrokenPipe(Object.assign(new Error("x"), { code: "EPIPE" }))).toBe(true);
+    expect(isBrokenPipe(Object.assign(new Error("x"), { code: "EIO" }))).toBe(false);
+    expect(isBrokenPipe("EPIPE")).toBe(false);
+    expect(isBrokenPipe(null)).toBe(false);
+  });
+  test("an EPIPE from a closed reader exits 141 quietly; other errors are left to the crash handler", () => {
+    const listeners: Record<string, ((e: unknown) => void)[]> = {};
+    const proc = { on: (ev: string, fn: (e: unknown) => void) => ((listeners[ev] ??= []).push(fn), proc) };
+    const exits: number[] = [];
+    installBrokenPipeExit(proc, (c) => exits.push(c));
+    for (const fn of listeners.uncaughtException ?? []) fn(Object.assign(new Error("w"), { code: "EPIPE" }));
+    for (const fn of listeners.unhandledRejection ?? []) fn(Object.assign(new Error("w"), { code: "EPIPE" }));
+    expect(exits).toEqual([141, 141]);
+    for (const fn of listeners.uncaughtException ?? []) fn(new Error("real bug"));
+    expect(exits).toEqual([141, 141]);
   });
 });
 

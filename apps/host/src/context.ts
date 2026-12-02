@@ -141,6 +141,27 @@ export function terminalIO(
   };
 }
 
+/** True for the error a write gets when the reader has gone away (`anyone-host status | head -1`). */
+export function isBrokenPipe(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "EPIPE";
+}
+
+/**
+ * A reader that stops early (`anyone-host status | head -1`) closes our output. Over SSH, SIGPIPE
+ * is ignored, so the next write throws EPIPE: stop quietly with the usual broken-pipe status
+ * (128 + SIGPIPE) instead of a crash report. Install before installCrashHandlers.
+ */
+export function installBrokenPipeExit(
+  proc: { on(event: "uncaughtException" | "unhandledRejection", listener: (e: unknown) => void): unknown },
+  exit: (code: number) => void,
+): void {
+  for (const event of ["uncaughtException", "unhandledRejection"] as const) {
+    proc.on(event, (e) => {
+      if (isBrokenPipe(e)) exit(141);
+    });
+  }
+}
+
 /**
  * For installCrashHandlers: the first crash is logged and exits (after the flush); a second one
  * that arrives while that flush runs is neither logged nor exits again.

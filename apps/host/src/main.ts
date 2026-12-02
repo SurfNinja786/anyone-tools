@@ -2,7 +2,7 @@ import { installCrashHandlers } from "@anyone-tools/common";
 import { socksDial } from "@anyone-tools/hosts-list";
 import { runCli } from "./cli";
 import { COMMANDS } from "./commands";
-import { crashOnce, flushThenExit, makeLogger, parseSudoUid, terminalIO, type Ctx } from "./context";
+import { crashOnce, flushThenExit, installBrokenPipeExit, makeLogger, parseSudoUid, terminalIO, type Ctx } from "./context";
 import { realNet } from "./net";
 import { realSys } from "./sys-real";
 import { SOCKS_HOST, SOCKS_PORT, hostAnyoneNet } from "./wire";
@@ -12,6 +12,7 @@ import { SOCKS_HOST, SOCKS_PORT, hostAnyoneNet } from "./wire";
 // Under systemd (the watchdog), JOURNAL_STREAM is set and lines carry journald priority markers.
 const log = makeLogger((line) => void process.stderr.write(`${line}\n`), process.env);
 const exitFlushed = (code: number) => flushThenExit([process.stdout, process.stderr], (c) => process.exit(c), code);
+installBrokenPipeExit(process, (code) => process.exit(code));
 const crash = crashOnce(log, (code) => void exitFlushed(code));
 installCrashHandlers(process, crash.log, crash.exit);
 
