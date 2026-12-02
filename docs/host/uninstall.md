@@ -7,9 +7,11 @@
 It asks every question first, before it changes anything, so you can still say no:
 
 1. `Uninstall anyone-host?`
-2. Whether to back up your site keys first. Type a file path (for example
-   `/root/anyone-site-keys.tar`), or press Enter to skip. If the backup fails, uninstall stops
-   before removing anything.
+2. Whether to back up your site keys first. Type a full path that starts with `/` (for example
+   `/root/anyone-site-keys.tar`), or press Enter, or type `n`, `no` or `skip`, to skip. Any other
+   answer (such as `keys.tar` or `~/keys.tar`) is asked again once; if the second answer is not a
+   full path either, no backup is made and uninstall says so. If the backup fails, uninstall
+   stops before removing anything.
 3. `Delete the site keys?` The keys **are** your address: without them, or a backup, the address
    is gone for good. The keys are deleted only if you answer **yes** and then type
 

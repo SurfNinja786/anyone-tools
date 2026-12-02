@@ -68,6 +68,12 @@ Then check:
 If the restored keys are for a different address than this server had before, run
 `sudo anyone-host setup` once more, so anyone-host records the address.
 
+After a restore (and whenever setup runs with keys that were already there, for example after an
+uninstall that kept them), the site can take 10 to 15 minutes to become reachable: the network may
+still hand out the old copy of your site's record until it expires. Setup says "Re-using your
+existing address" and waits up to 15 minutes. A brand-new address is usually reachable within a
+minute or two.
+
 ## Move your site to a new server
 
 1. On the new server, [install anyone-host](install.md) and run `sudo anyone-host setup`.

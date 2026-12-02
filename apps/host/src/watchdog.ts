@@ -132,6 +132,8 @@ const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
  *    a restart, then fetch again (one retry). A skipped restart still gets the re-check. Each
  *    unit's config is checked first (anon --verify-config, nginx -t); a unit whose config is
  *    invalid is not restarted, and if none is restarted the run goes on like a skipped restart.
+ *    One warning gives the cause and the decision: "restarting <units>" only for units that will
+ *    be restarted, otherwise "not restarting yet" (backoff) or "not restarting" (configs invalid).
  * 4. Still down and alerts on: alert, at most once per 6 hours. The alert settings are re-read
  *    first (deps.alertsNow), so an "alerts off" made during the run is respected.
  */
@@ -160,24 +162,23 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
 
   const network = await deps.networkCheck();
   let units: readonly RestartUnit[];
+  /** Why a restart is due; the decision (restarting, or why not) is logged after it, once known. */
+  let cause: string;
   if (network.state === "network") {
     networkStreak = state.networkStreak + 1;
     if (state.networkStreak < NETWORK_STREAK_LIMIT) {
       deps.log("warn", `network issue: the site is down (${first.detail}) and the hosts list is unreachable too (${network.detail}); not restarting`);
       return done("network", `site down (${first.detail}); hosts list unreachable (${network.detail})`);
     }
-    deps.log(
-      "warn",
-      `the hosts list has been unreachable for ${networkStreak} runs in a row (${network.detail}); treating it as a local client fault and restarting anon`,
-    );
+    cause = `the hosts list has been unreachable for ${networkStreak} runs in a row (${network.detail}); treating it as a local client fault`;
     units = [ANON];
   } else if (network.state === "local") {
     networkStreak = 0;
-    deps.log("warn", `site down (${first.detail}) and the local anon client is at fault (${network.detail}); restarting anon`);
+    cause = `site down (${first.detail}) and the local anon client is at fault (${network.detail})`;
     units = [ANON];
   } else {
     networkStreak = 0;
-    deps.log("warn", `site down (${first.detail}) but the network is fine; restarting ${describeUnits(RESTART_UNITS)}`);
+    cause = `site down (${first.detail}) but the network is fine`;
     units = RESTART_UNITS;
   }
 
@@ -187,10 +188,12 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
   const invalid: string[] = [];
   if (skip) {
     deps.log(
-      "info",
-      `not restarting: the last restart was ${minutes(restartAt - state.lastRestartAt!)} ago, and the wait between restarts is now ${minutes(state.restartBackoffMs)}`,
+      "warn",
+      `${cause}; not restarting yet: the last restart was ${minutes(restartAt - state.lastRestartAt!)} ago (wait is now ${minutes(state.restartBackoffMs)})`,
     );
   } else {
+    // Every config is checked before any restart, so the decision line names exactly what restarts.
+    const valid: RestartUnit[] = [];
     for (const u of units) {
       let problem: string | null;
       try {
@@ -201,8 +204,16 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
       if (problem !== null) {
         deps.log("error", `config invalid, not restarting ${u.unit}: ${problem}`);
         invalid.push(u.label);
-        continue;
+      } else {
+        valid.push(u);
       }
+    }
+    if (valid.length === 0) {
+      deps.log("warn", `${cause}; not restarting: the config of ${invalid.join(" and ")} is invalid`);
+    } else {
+      deps.log("warn", `${cause}; restarting ${describeUnits(valid)}`);
+    }
+    for (const u of valid) {
       restarted.push(u); // counted even when the restart fails: it may have stopped the unit
       try {
         await deps.restart(u.unit, u.timeoutMs);

@@ -7,7 +7,7 @@ import { NTFY_SH_WARNING, SERVER_ALERT } from "../src/alerts";
 import { USAGE } from "../src/cli";
 import { KEY_WARNING, restoreSteps } from "../src/commands/backup";
 import { COMMANDS } from "../src/commands/index";
-import { PRIVACY_NOTE, TMUX_HINT } from "../src/commands/setup";
+import { KEPT_KEYS_NOTE, PRIVACY_NOTE, TMUX_HINT } from "../src/commands/setup";
 import { ANONRC_KEPT_BACKUP, DELETE_WORDS } from "../src/commands/uninstall";
 import { UNS_RECORD_KEY } from "../src/name/uns";
 import { PATHS } from "../src/paths";
@@ -76,6 +76,8 @@ describe("owner guides", () => {
   test("uninstall.md shows the exact words to type and where a rejected anonrc is kept", () => {
     const u = read("uninstall.md");
     expect(u).toContain(DELETE_WORDS);
+    expect(u).toContain("full path that starts with `/`");
+    for (const w of ["`n`", "`no`", "`skip`"]) expect(u).toContain(w);
     expect(u).toContain(ANONRC_KEPT_BACKUP);
     for (const p of [PATHS.aptSource, PATHS.aptKey]) expect(u).toContain(p);
     expect(u).toContain("anon anon/terms");
@@ -87,6 +89,12 @@ describe("owner guides", () => {
     contains(f, TMUX_HINT);
     expect(f).toContain(SYMLINK_RULE);
     expect(f).toContain(`last ${KEEP_RELEASES} copies`);
+  });
+
+  test("first-site.md quotes the kept-keys note, and keys.md explains the slower first visit after a restore", () => {
+    contains(read("first-site.md"), KEPT_KEYS_NOTE);
+    expect(flat(read("keys.md"))).toContain("10 to 15 minutes to become reachable");
+    expect(KEPT_KEYS_NOTE).toContain("Re-using your existing address");
   });
 
   test("first-site.md quotes every fixed finding text publish can print", () => {

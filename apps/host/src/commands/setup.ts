@@ -40,8 +40,18 @@ const HOSTNAME_WAIT_MS = 2 * 60_000;
 const HOSTNAME_POLL_MS = 2_000;
 /** A hostname file is 63 bytes (56 + ".anyone" + newline). */
 const HOSTNAME_MAX_BYTES = 256;
-const SITE_WAIT_MS = 5 * 60_000;
-const SITE_POLL_MS = 15_000;
+/** How long setup waits for a new site to become reachable. */
+export const SITE_WAIT_MS = 5 * 60_000;
+/**
+ * The wait when the address was re-used (its keys were there before this run): the network's
+ * directories may keep handing out the previous copy of the site's record (its descriptor) for
+ * 10 to 15 minutes. Measured in E2E run 1: about 11 minutes, against 15 s for fresh keys.
+ */
+export const SITE_WAIT_KEPT_KEYS_MS = 15 * 60_000;
+export const SITE_POLL_MS = 15_000;
+/** Printed when setup finds an existing address (keys kept by uninstall, restored, or a re-run). */
+export const KEPT_KEYS_NOTE =
+  "Re-using your existing address: the network may still hand out the old copy of your site's record for 10–15 minutes, so it can take that long to become reachable.";
 const DEFAULT_TITLE = "My .anyone site";
 
 export class SetupError extends Error {
@@ -81,9 +91,18 @@ async function waitForHostname(ctx: Ctx): Promise<string> {
   }
 }
 
-/** Publishing the descriptor takes a while; show progress, give up after 5 minutes. */
-async function waitForSite(ctx: Ctx, address: string): Promise<boolean> {
-  ctx.io.out("    Waiting for your site to appear on the Anyone network (usually 1 to 3 minutes, at most 5)...");
+/**
+ * Publishing the descriptor takes a while; show progress, give up after 5 minutes, or 15 when the
+ * address was re-used (`keptKeys`). Each poll is one probe, with the probe's own timeout.
+ */
+async function waitForSite(ctx: Ctx, address: string, keptKeys: boolean): Promise<boolean> {
+  const waitMs = keptKeys ? SITE_WAIT_KEPT_KEYS_MS : SITE_WAIT_MS;
+  const waitMin = waitMs / 60_000;
+  ctx.io.out(
+    keptKeys
+      ? `    Waiting for your site to appear on the Anyone network (with a re-used address this can take up to ${waitMin} minutes)...`
+      : `    Waiting for your site to appear on the Anyone network (usually 1 to 3 minutes, at most ${waitMin})...`,
+  );
   const start = ctx.monotonicNow();
   for (;;) {
     const p = await ctx.anyone.probe(address);
@@ -92,8 +111,12 @@ async function waitForSite(ctx: Ctx, address: string): Promise<boolean> {
       return true;
     }
     const elapsed = ctx.monotonicNow() - start;
-    if (elapsed + SITE_POLL_MS > SITE_WAIT_MS) {
-      ctx.io.out(`    Not reachable yet after 5 minutes (${p.detail}). This happens on a slow network; check later with: sudo anyone-host status`);
+    if (elapsed + SITE_POLL_MS > waitMs) {
+      ctx.io.out(
+        keptKeys
+          ? `    Not reachable yet after ${waitMin} minutes (${p.detail}). Your address was re-used, and the network may still be handing out the old copy of your site's record; check later with: sudo anyone-host status`
+          : `    Not reachable yet after ${waitMin} minutes (${p.detail}). This happens on a slow network; check later with: sudo anyone-host status`,
+      );
       return false;
     }
     ctx.io.out(`    still waiting (${Math.round(elapsed / 1000)} s): ${p.detail}`);
@@ -167,7 +190,8 @@ async function removeOurAnonBlock(ctx: Ctx, restartedThisRun: boolean): Promise<
 /**
  * Configures anon, nginx, the hidden service, the watchdog and the state, holding WATCHDOG_LOCK
  * so no watchdog run restarts anon or nginx meanwhile. Asks nothing (B3): `disableDefault` was
- * answered before. Returns the saved state, or null after a failure (rolled back and reported).
+ * answered before. Returns the saved state, and whether the address existed before this run
+ * (`keptKeys`), or null after a failure (rolled back and reported).
  *
  * Never rolled back: the packages, `systemctl enable anon`, and the hidden-service keys anon
  * creates. The keys ARE the address: a re-run (or a later setup) reuses them and gets the same
@@ -178,7 +202,7 @@ async function configure(
   before: HostState,
   disableDefault: boolean,
   step: (s: string) => void,
-): Promise<HostState | null> {
+): Promise<{ state: HostState; keptKeys: boolean } | null> {
   const { sys } = ctx;
   const rb = new Rollback();
   /** setup never finished: an interrupted run may have left any of the steps below behind. */
@@ -229,11 +253,14 @@ async function configure(
     if (!unfinished) rb.add("nginx site", () => undoNginx(sys, ng));
 
     step("4/6 Starting anon and creating your .anyone address");
+    // Keys kept by uninstall, restored from a backup, or left by an earlier run: the same address.
+    const keptKeys = await readHostname(ctx).then((a) => a !== null && isValidAddress(a), () => false);
     await run(sys, "systemctl", ["enable", "anon"], { timeoutMs: TIMEOUTS.systemctlChange });
     restartedAnon = true; // set first: a restart that times out may still have happened
     await restartUnit(sys, ANON_UNIT);
     const address = await waitForHostname(ctx);
     ctx.io.out(`    Your address: ${address}`);
+    if (keptKeys) ctx.io.out(`    ${KEPT_KEYS_NOTE}`);
 
     step("5/6 Installing the watchdog (checks your site every 10 minutes)");
     if (!timerExisted) rb.add("watchdog timer", () => removeWatchdog(sys)); // never one that was already there
@@ -241,7 +268,7 @@ async function configure(
 
     // B5: the backoff starts now, so the first watchdog runs do not restart a site that is still publishing.
     const now = sys.now();
-    return await updateState(sys, (fresh) => ({
+    const state = await updateState(sys, (fresh) => ({
       ...fresh,
       port,
       address,
@@ -249,6 +276,7 @@ async function configure(
       lastRestartAt: now,
       restartBackoffMs: RESTART_BACKOFF_INITIAL_MS,
     }));
+    return { state, keptKeys };
   } catch (e) {
     ctx.io.err(`Setup failed: ${describeError(e)}`);
     const undone = await rb.run((m) => ctx.io.err(`    ${m}`));
@@ -288,7 +316,7 @@ export function makeSetupCommand(opts: SetupOptions = { anonKeySha256: ANON_KEY_
 
     // ---- packages (they stay installed even if a later step fails) ----
     step("1/6 Adding Anyone's package repository");
-    await ensureAnonRepo(ctx.sys, ctx.net, platform.codename, opts.anonKeySha256);
+    await ensureAnonRepo(ctx.sys, ctx.net, platform.codename, opts.anonKeySha256, { sleep: ctx.sleep });
     await preseedTerms(ctx.sys);
     step("2/6 Installing anon and nginx (this can take a few minutes)");
     await installPackages(ctx.sys, { sleep: ctx.sleep });
@@ -302,17 +330,18 @@ export function makeSetupCommand(opts: SetupOptions = { anonKeySha256: ANON_KEY_
     }
 
     // ---- configuration (rolled back on failure), with no watchdog run in between ----
-    const state = await holdWatchdogLock(
+    const configured = await holdWatchdogLock(
       ctx.sys,
       () => ctx.io.out(`    ${WATCHDOG_WAIT_NOTE}`),
       () => configure(ctx, before, disableDefault, step),
     );
-    if (!state) return 1;
+    if (!configured) return 1;
+    const { state, keptKeys } = configured;
     const address = state.address!;
 
     // ---- content and extras (failures here are reported; the host itself is set up) ----
     step("6/6 Your site");
-    await waitForSite(ctx, address);
+    await waitForSite(ctx, address, keptKeys);
     try {
       const dir = await chooseContent(ctx, args);
       if (dir && !(await scanAndPublish(ctx, dir, args.force))) {

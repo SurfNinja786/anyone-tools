@@ -328,7 +328,7 @@ describe("watchdog command", () => {
 });
 
 describe("watchdog command: config checks (final review I1)", () => {
-  test("checks anon with --verify-config and nginx with nginx -t, each before its restart", async () => {
+  test("checks anon with --verify-config and nginx with nginx -t, both before any restart", async () => {
     const sys = await stateSys({ alerts: ALERTS_ON });
     const t = makeCtx({ sys, net: fakeNet(), anyone: { probe: async () => ({ up: false, detail: "timeout" }) } });
     expect(await watchdogCommand(t.ctx, parseArgs(["watchdog"]))).toBe(0);
@@ -337,8 +337,8 @@ describe("watchdog command: config checks (final review I1)", () => {
       .map((c) => [[c.cmd, ...c.args].join(" "), c.opts?.timeoutMs]);
     expect(seq).toEqual([
       [[PATHS.anonBin, ...VERIFY_ARGS].join(" "), TIMEOUTS.verifyConfig],
-      ["systemctl restart anon@default", TIMEOUTS.restartUnit],
       ["nginx -t", TIMEOUTS.nginxTest],
+      ["systemctl restart anon@default", TIMEOUTS.restartUnit],
       ["systemctl restart nginx", TIMEOUTS.nginxReload],
     ]);
   });

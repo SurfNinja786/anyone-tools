@@ -52,20 +52,25 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
    - **"site up"**: all fine at that check.
    - **"network issue"**: your server could not reach the Anyone network, so it did nothing. If
      `anon@default` runs, the problem is usually the network; wait.
-   - **"but the network is fine; restarting"**: your site did not answer, so it restarted anon
-     and nginx.
+   - **"but the network is fine"**: your site did not answer, though the network works. The
+     line ends with what the watchdog did: "restarting anon and nginx" (only the ones whose
+     settings passed the check, see below), or one of the "not restarting" reasons below.
    - **"the local anon client is at fault"**: anon on this server was stopped or not accepting
-     connections, so it restarted anon.
-   - **"treating it as a local client fault and restarting anon"**: the network looked down for
-     an hour, so it restarted anon in case the fault is on this server after all.
-   - **"not restarting: the last restart was"**: it restarted recently, so it waits (30 minutes
-     at first, doubling up to 4 hours while restarts do not help). This stops a broken site from
-     being restarted over and over.
+     connections, so it restarts anon. The line ends the same way.
+   - **"treating it as a local client fault"**: the network looked down for an hour, so it
+     restarts anon in case the fault is on this server after all. The line ends the same way.
+   - **"not restarting yet: the last restart was"**: it restarted recently, so it waits (30
+     minutes at first, doubling up to 4 hours while restarts do not help). The line ends with how
+     long ago that was and the current wait, for example "the last restart was 1 min ago (wait
+     is now 30 min)". This stops a broken site from being restarted over and over. Right after
+     setup this is normal: setup counts as a restart.
    - **"config invalid, not restarting"**: before restarting anon or nginx, the watchdog checks
      its settings files, and these were rejected. A restart would have stopped that program for
      good (for nginx: every site on this machine), so it left it running and did not restart it.
      The reason follows in the line. Check by hand with `sudo nginx -t`, or for anon with
-     `journalctl -u anon@default -n 50`, fix the file, then wait for the next check.
+     `journalctl -u anon@default -n 50`, fix the file, then wait for the next check. When no
+     program could be restarted, the next line says **"not restarting: the config of"** and
+     names them.
    - **"site recovered"**: it fixed itself.
    - **"still down after restarting"**: the restart did not help. Look at the anon and nginx
      logs below.
@@ -99,6 +104,7 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
 | "supports amd64 and arm64 only" | This processor is not supported. Nothing was changed. |
 | "is not supported yet" | Your Debian or Ubuntu version has no recent enough `anon` package from Anyone yet. Nothing was changed. Use Ubuntu 24.04 or Debian 12 (see [install](install.md)). |
 | "is too old: .anyone addresses need anon" | An old anon is installed. Run `sudo apt-get update && sudo apt-get install anon`, then setup again. |
+| "could not download Anyone's apt key" | Setup tried three times, 5 seconds apart, and the server could not reach `deb.en.anyone.tech`. Check the server's network (for example `curl -sI https://deb.en.anyone.tech`), then run setup again. Nothing was changed. |
 | "Anyone's apt key does not match" | The key that signs Anyone's packages is not the one anyone-host trusts. Either Anyone changed its key, or the download was tampered with. Do not continue. Check for an anyone-host update and Anyone's announcements. |
 | "the package lock is still held after" | Another program is installing packages (on a new server, usually the automatic updates). Wait 10 minutes, check with `ps aux \| grep -E 'apt\|dpkg'`, then run setup again. |
 | "installing packages timed out" | apt or dpkg may still be running in the background. Wait a few minutes before you run setup again, or it will find the package system busy. |
@@ -118,7 +124,7 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
 | "no free port between" | Ports 8091 and up are all taken on this machine. Free one. |
 | "anon did not create" | anon did not start with your site within 2 minutes. Read `journalctl -u anon@default -n 50`. |
 | "Waiting for a watchdog check in progress to finish" | A watchdog check was running. Setup (or uninstall) waits for it, up to 16 minutes, so the two never change anon at the same time. Leave it running. |
-| "Not reachable yet after 5 minutes" | Normal on a slow network: publishing a new site on the Anyone network can take a while. Check later with `status`. |
+| "Not reachable yet after" | After 5 minutes: normal on a slow network, publishing a new site on the Anyone network can take a while. After 15 minutes, with "Your address was re-used": setup found your existing keys (kept by uninstall, restored from a backup, or a second run of setup), and the network can keep handing out the old copy of your site's record for 10–15 minutes. Either way, check later with `status`. |
 | "is not valid JSON" | The settings file `/etc/anyone-host/config.json` is damaged. Move it away (`sudo mv /etc/anyone-host/config.json /root/`) and run `sudo anyone-host setup` again. Your address is kept: it lives in the keys, not in that file. |
 | "another anyone-host command is running" | Two anyone-host commands overlapped. Try again in a moment. |
 

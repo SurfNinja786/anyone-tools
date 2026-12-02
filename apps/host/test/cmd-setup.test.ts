@@ -2,7 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { WATCHDOG_WAIT_NOTE } from "../src/watchdog";
 import { LIVE_SIGNERS } from "@anyone-tools/hosts-list";
 import { parseArgs } from "../src/cli";
-import { makeSetupCommand, PRIVACY_NOTE, TMUX_HINT } from "../src/commands/setup";
+import {
+  KEPT_KEYS_NOTE,
+  makeSetupCommand,
+  PRIVACY_NOTE,
+  SITE_POLL_MS,
+  SITE_WAIT_KEPT_KEYS_MS,
+  SITE_WAIT_MS,
+  TMUX_HINT,
+} from "../src/commands/setup";
 import { sha256Hex } from "../src/hash";
 import { uninstallCommand } from "../src/commands/uninstall";
 import { PATHS, PUBLISH_LOCK, RUN_DIR, STATE_LOCK, WATCHDOG_LOCK } from "../src/paths";
@@ -291,6 +299,54 @@ describe("setup", () => {
     const t = makeCtx({ sys, net: keyNet(), anyone: { probe: async () => ({ up: false, detail: "timeout" }) } });
     expect(await setup(t.ctx, yes)).toBe(0);
     expect(t.out.join("\n")).toContain("Not reachable yet after 5 minutes");
+  });
+});
+
+describe("setup: reachability wait with fresh or kept keys (E2E run 1)", () => {
+  const down = () => {
+    let probes = 0;
+    return { probe: async () => (probes++, { up: false, detail: "timeout" }), count: () => probes };
+  };
+
+  test("fresh keys: no re-use note, the usual wait, and the generic slow-network text", async () => {
+    const sys = machine();
+    const p = down();
+    const t = makeCtx({ sys, net: keyNet(), anyone: { probe: p.probe } });
+    expect(await setup(t.ctx, yes)).toBe(0);
+    const out = t.out.join("\n");
+    expect(out).not.toContain(KEPT_KEYS_NOTE);
+    expect(out).toContain("usually 1 to 3 minutes, at most 5");
+    expect(out).toContain("Not reachable yet after 5 minutes (timeout). This happens on a slow network");
+    expect(p.count()).toBe(SITE_WAIT_MS / SITE_POLL_MS + 1); // at 0 s, every 15 s, and at the limit
+  });
+
+  test("kept keys: says the address is re-used, waits up to 15 minutes, and names that reason on a timeout", async () => {
+    const sys = machine().seedFile(PATHS.hsHostname, `${ADDRESS}\n`, 0o600);
+    const p = down();
+    const t = makeCtx({ sys, net: keyNet(), anyone: { probe: p.probe } });
+    expect(await setup(t.ctx, yes)).toBe(0);
+    const out = t.out.join("\n");
+    expect(KEPT_KEYS_NOTE).toBe(
+      "Re-using your existing address: the network may still hand out the old copy of your site's record for 10–15 minutes, so it can take that long to become reachable.",
+    );
+    expect(out).toContain(KEPT_KEYS_NOTE);
+    expect(SITE_WAIT_KEPT_KEYS_MS).toBe(15 * 60_000);
+    expect(out).toContain("with a re-used address this can take up to 15 minutes");
+    expect(p.count()).toBe(SITE_WAIT_KEPT_KEYS_MS / SITE_POLL_MS + 1);
+    expect(out).toContain("Not reachable yet after 15 minutes (timeout).");
+    expect(out).toContain("old copy of your site's record");
+    expect(out).not.toContain("This happens on a slow network");
+    expect(out).toContain("sudo anyone-host status");
+  });
+
+  test("kept keys and reachable at once: the note, then reachable", async () => {
+    const sys = machine().seedFile(PATHS.hsHostname, `${ADDRESS}\n`, 0o600);
+    const t = makeCtx({ sys, net: keyNet() });
+    expect(await setup(t.ctx, yes)).toBe(0);
+    const out = t.out.join("\n");
+    expect(out).toContain(KEPT_KEYS_NOTE);
+    expect(out).toContain("Reachable through the Anyone network");
+    expect(out.indexOf(KEPT_KEYS_NOTE)).toBeLessThan(out.indexOf("Reachable through the Anyone network"));
   });
 });
 

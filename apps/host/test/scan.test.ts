@@ -578,6 +578,19 @@ describe("blockingFindings / formatFindings", () => {
       "  i index.html: https://x.example (visitors who click it leave the Anyone network)",
     ]);
   });
+
+  test("every warning says why: an outside resource and a tracker carry a short reason", () => {
+    const text = formatFindings([
+      { level: "warn", kind: "external-resource", file: "index.html", detail: "https://www.googletagmanager.com/gtag/js" },
+      { level: "warn", kind: "tracker", file: "index.html", detail: "googletagmanager.com" },
+      { level: "warn", kind: "tracker", file: "index.html", detail: "gtag()" },
+    ]);
+    expect(text.split("\n")).toEqual([
+      "  ! index.html: https://www.googletagmanager.com/gtag/js (loads from outside the Anyone network)",
+      "  ! index.html: googletagmanager.com (known tracker)",
+      "  ! index.html: gtag() (known tracker)",
+    ]);
+  });
 });
 
 /** A minimal ustar archive: one header per name (no data), then two zero blocks. */

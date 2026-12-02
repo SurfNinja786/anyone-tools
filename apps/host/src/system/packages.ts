@@ -46,8 +46,44 @@ async function sameBytes(sys: Sys, path: string, want: Uint8Array): Promise<bool
   }
 }
 
-/** Adds Anyone's apt key (checked against a pinned SHA-256) and source list. Idempotent. */
-export async function ensureAnonRepo(sys: Sys, net: Net, codename: string, keySha256: string = ANON_KEY_SHA256): Promise<void> {
+/** Attempts at downloading the apt key, in all: one network blip must not end setup. */
+export const KEY_DOWNLOAD_ATTEMPTS = 3;
+/** The pause between two key download attempts. */
+export const KEY_RETRY_PAUSE_MS = 5_000;
+
+/**
+ * GETs the apt key, retrying a NetError (timeout, connection) up to KEY_DOWNLOAD_ATTEMPTS
+ * attempts in all, KEY_RETRY_PAUSE_MS apart. An HTTP status is returned as it is, not retried.
+ */
+async function downloadKey(net: Net, sleep: (ms: number) => Promise<void>): Promise<HttpsResponse> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await net.httpsGet(ANON_KEY_URL, { maxBytes: 65_536, timeoutMs: 30_000 });
+    } catch (e) {
+      if (!(e instanceof NetError)) throw e;
+      if (attempt >= KEY_DOWNLOAD_ATTEMPTS) {
+        throw new PackagesError(
+          `could not download Anyone's apt key from ${ANON_KEY_URL} after ${KEY_DOWNLOAD_ATTEMPTS} attempts: ${e.message}. ` +
+            `Check the server's network connection, then run setup again.`,
+        );
+      }
+      await sleep(KEY_RETRY_PAUSE_MS);
+    }
+  }
+}
+
+/**
+ * Adds Anyone's apt key (checked against a pinned SHA-256) and source list. Idempotent.
+ * `sleep` (between download retries) is injectable for tests.
+ */
+export async function ensureAnonRepo(
+  sys: Sys,
+  net: Net,
+  codename: string,
+  keySha256: string = ANON_KEY_SHA256,
+  opts: { sleep?: (ms: number) => Promise<void> } = {},
+): Promise<void> {
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
   let keyOk = false;
   try {
     keyOk = sha256Hex(await sys.readFile(PATHS.aptKey)) === keySha256;
@@ -55,13 +91,7 @@ export async function ensureAnonRepo(sys: Sys, net: Net, codename: string, keySh
     keyOk = false;
   }
   if (!keyOk) {
-    let res: HttpsResponse;
-    try {
-      res = await net.httpsGet(ANON_KEY_URL, { maxBytes: 65_536, timeoutMs: 30_000 });
-    } catch (e) {
-      if (e instanceof NetError) throw new PackagesError(`could not download Anyone's apt key from ${ANON_KEY_URL}: ${e.message}`);
-      throw e;
-    }
+    const res = await downloadKey(net, sleep);
     if (res.status !== 200) throw new PackagesError(`could not download Anyone's apt key: HTTP ${res.status} from ${ANON_KEY_URL}`);
     const got = sha256Hex(res.body);
     if (got !== keySha256) {
