@@ -50,11 +50,21 @@ Versions tested: anon 0.4.10.2-live (Debian/Ubuntu package from deb.en.anyone.te
 - **Impact:** automated installs (scripts, Ansible, cloud-init) fail with an unclear error unless the person knows to run `echo "anon anon/terms boolean true" | debconf-set-selections` first.
 - **Suggested fix:** document the pre-seed step on the install page (the docs mention it, but only under relay setup), or make the error message name the fix.
 
-## 6. Re-using a hidden-service key is slow to become reachable
+## 6. The client keeps a stale hidden-service descriptor and never re-fetches it
 
-- **What:** when a site's hidden service is removed and then re-added with the **same keys**, the site stays unreachable for about **11 minutes**. A fresh key is reachable in about 15 s. The service builds its new descriptor right away (`GETINFO hs/service/desc/id/…` returns it), but clients get the old, stale descriptor from the HSDirs until it is replaced.
-- **Impact:** owners who restore a backup or reinstall see their site "down" for 10–15 minutes and may assume it's broken.
-- **Note:** this is most likely behaviour inherited from Tor, not a bug. It's worth knowing about, and worth documenting for site operators.
+- **What:** this is the one that hurts most in practice.
+  - When a hidden service is restarted with the **same keys**, a client that looked the address up just before the new descriptor was uploaded gets the **old descriptor**, whose intro points are dead.
+  - That client keeps the stale descriptor and **does not re-fetch it**, even though every connection fails. We saw 28+ minutes of continuous `Proxy connection timed out` failures.
+  - Sending `HSFETCH <address>` on the control port fixed it within about 10 seconds (HTTP 200). Upstream Tor normally re-fetches the descriptor once all intro points have failed.
+- **Reproduce** (0.4.10.2-live, Ubuntu 24.04, the service and client in the same anon process):
+  1. Run a hidden service and confirm it is reachable.
+  2. Remove it from anonrc and restart. Re-add it with the same `HiddenServiceDir` and restart again.
+  3. Right away, `curl --socks5-hostname 127.0.0.1:9050 http://<addr>.anyone/` fails, and it keeps failing for 15–30+ minutes.
+  4. `HSFETCH <addr>` on the control port makes it work at once.
+- **Impact:**
+  - Any visitor who looked a site up during a restart window is locked out for a long time.
+  - Monitoring that runs on the same machine reports the site as down when it is actually up.
+- **Note:** anyone-host now works around this by sending `HSFETCH` before deciding a site is down.
 
 ## 7. The live consensus has no exit relays
 
