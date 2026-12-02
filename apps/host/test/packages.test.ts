@@ -7,6 +7,8 @@ import {
   ANON_KEY_URL,
   aptSourceLine,
   ensureAnonRepo,
+  KEY_DOWNLOAD_ATTEMPTS,
+  KEY_RETRY_PAUSE_MS,
   installPackages,
   PackagesError,
   preseedTerms,
@@ -55,12 +57,47 @@ describe("ensureAnonRepo", () => {
     await expect(ensureAnonRepo(new FakeSys(), keyNet(503), "noble", KEY_HASH)).rejects.toThrow(PackagesError);
   });
 
-  test("a NetError (timeout, connection, redirect, size) is a PackagesError naming the key URL", async () => {
+  test("a NetError (timeout, connection, redirect, size) on every attempt is a PackagesError naming the key URL", async () => {
     const net = fakeNet({ get: () => Promise.reject(new NetError("timed out after 30000 ms: deb.en.anyone.tech")) });
-    const err = await ensureAnonRepo(new FakeSys(), net, "noble", KEY_HASH).catch((e) => e);
+    const sleeps: number[] = [];
+    const err = await ensureAnonRepo(new FakeSys(), net, "noble", KEY_HASH, { sleep: async (ms) => void sleeps.push(ms) }).catch((e) => e);
     expect(err).toBeInstanceOf(PackagesError);
     expect(err.message).toContain(ANON_KEY_URL);
     expect(err.message).toContain("timed out");
+    expect(err.message).toContain(`after ${KEY_DOWNLOAD_ATTEMPTS} attempts`);
+    expect(net.gets).toHaveLength(KEY_DOWNLOAD_ATTEMPTS);
+    expect(sleeps).toEqual([KEY_RETRY_PAUSE_MS, KEY_RETRY_PAUSE_MS]);
+  });
+
+  test("retries a NetError: two failures, then the key downloads", async () => {
+    let n = 0;
+    const net = fakeNet({
+      get: () => (++n <= 2 ? Promise.reject(new NetError("timed out after 30000 ms: deb.en.anyone.tech")) : { status: 200, body: KEY }),
+    });
+    const sleeps: number[] = [];
+    const sys = new FakeSys();
+    await ensureAnonRepo(sys, net, "noble", KEY_HASH, { sleep: async (ms) => void sleeps.push(ms) });
+    expect(net.gets).toHaveLength(3);
+    expect(sleeps).toEqual([5_000, 5_000]);
+    expect(sys.text(PATHS.aptKey)).toBe(new TextDecoder().decode(KEY));
+  });
+
+  test("a hash mismatch is not retried", async () => {
+    const net = keyNet();
+    const sleeps: number[] = [];
+    const err = await ensureAnonRepo(new FakeSys(), net, "noble", "0".repeat(64), { sleep: async (ms) => void sleeps.push(ms) }).catch((e) => e);
+    expect(err).toBeInstanceOf(PackagesError);
+    expect(err.message).toMatch(/does not match/);
+    expect(net.gets).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  test("an HTTP error status is not retried", async () => {
+    const net = keyNet(503);
+    const sleeps: number[] = [];
+    await expect(ensureAnonRepo(new FakeSys(), net, "noble", KEY_HASH, { sleep: async (ms) => void sleeps.push(ms) })).rejects.toThrow(PackagesError);
+    expect(net.gets).toHaveLength(1);
+    expect(sleeps).toEqual([]);
   });
 
   test("an already-correct key is not downloaded again", async () => {

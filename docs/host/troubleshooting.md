@@ -99,6 +99,7 @@ files on disk are the ones an older version wrote. Only setup rewrites them, so 
 | "supports amd64 and arm64 only" | This processor is not supported. Nothing was changed. |
 | "is not supported yet" | Your Debian or Ubuntu version has no recent enough `anon` package from Anyone yet. Nothing was changed. Use Ubuntu 24.04 or Debian 12 (see [install](install.md)). |
 | "is too old: .anyone addresses need anon" | An old anon is installed. Run `sudo apt-get update && sudo apt-get install anon`, then setup again. |
+| "could not download Anyone's apt key" | Setup tried three times, 5 seconds apart, and the server could not reach `deb.en.anyone.tech`. Check the server's network (for example `curl -sI https://deb.en.anyone.tech`), then run setup again. Nothing was changed. |
 | "Anyone's apt key does not match" | The key that signs Anyone's packages is not the one anyone-host trusts. Either Anyone changed its key, or the download was tampered with. Do not continue. Check for an anyone-host update and Anyone's announcements. |
 | "the package lock is still held after" | Another program is installing packages (on a new server, usually the automatic updates). Wait 10 minutes, check with `ps aux \| grep -E 'apt\|dpkg'`, then run setup again. |
 | "installing packages timed out" | apt or dpkg may still be running in the background. Wait a few minutes before you run setup again, or it will find the package system busy. |
