@@ -11,6 +11,7 @@ import { TEMPLATE_NAMES, writeTemplate, type TemplateName } from "../site/templa
 import { loadState, RESTART_BACKOFF_INITIAL_MS, updateState, type HostState } from "../state";
 import { isNotFound, readTextIfExists, run } from "../sys";
 import { applyAnonrc, blockPort, hasBlock, removeBlock, restoreAnonrc, unapplyAnonrc } from "../system/anonrc";
+import { REFRESH_SETTLE_MS } from "../system/anon-control";
 import { checkAnonVersion, detect } from "../system/detect";
 import { choosePort, defaultSiteEnabled, existingSitePort, foreignNginxSite, installNginxSite, undoNginx } from "../system/nginx";
 import { ANON_KEY_SHA256, ANON_TERMS_URL, ensureAnonRepo, installPackages, preseedTerms } from "../system/packages";
@@ -45,13 +46,17 @@ export const SITE_WAIT_MS = 5 * 60_000;
 /**
  * The wait when the address was re-used (its keys were there before this run): the network's
  * directories may keep handing out the previous copy of the site's record (its descriptor) for
- * 10 to 15 minutes. Measured in E2E run 1: about 11 minutes, against 15 s for fresh keys.
+ * 10 to 15 minutes. Measured in E2E run 1: about 11 minutes, against 15 s for fresh keys. E2E run
+ * 2 showed why it could take even longer: the local anon kept that stale copy and never fetched it
+ * again. The wait now asks anon to re-fetch it (HSFETCH), so this upper bound should rarely matter.
  */
 export const SITE_WAIT_KEPT_KEYS_MS = 15 * 60_000;
 export const SITE_POLL_MS = 15_000;
+/** At most one descriptor refresh (HSFETCH) per this long while setup waits. */
+export const REFRESH_MIN_INTERVAL_MS = 60_000;
 /** Printed when setup finds an existing address (keys kept by uninstall, restored, or a re-run). */
 export const KEPT_KEYS_NOTE =
-  "Re-using your existing address: the network may still hand out the old copy of your site's record for 10–15 minutes, so it can take that long to become reachable.";
+  "Re-using your existing address: the network may still hand out the old copy of your site's record, so it can take a few minutes; anyone-host refreshes the record while waiting.";
 const DEFAULT_TITLE = "My .anyone site";
 
 export class SetupError extends Error {
@@ -93,7 +98,10 @@ async function waitForHostname(ctx: Ctx): Promise<string> {
 
 /**
  * Publishing the descriptor takes a while; show progress, give up after 5 minutes, or 15 when the
- * address was re-used (`keptKeys`). Each poll is one probe, with the probe's own timeout.
+ * address was re-used (`keptKeys`). Each poll is one probe, with the probe's own timeout. After a
+ * failed poll (the first one included, at most once per REFRESH_MIN_INTERVAL_MS), anon is asked
+ * to fetch the descriptor again; when it accepts, the next poll follows REFRESH_SETTLE_MS later
+ * instead of SITE_POLL_MS.
  */
 async function waitForSite(ctx: Ctx, address: string, keptKeys: boolean): Promise<boolean> {
   const waitMs = keptKeys ? SITE_WAIT_KEPT_KEYS_MS : SITE_WAIT_MS;
@@ -104,6 +112,8 @@ async function waitForSite(ctx: Ctx, address: string, keptKeys: boolean): Promis
       : `    Waiting for your site to appear on the Anyone network (usually 1 to 3 minutes, at most ${waitMin})...`,
   );
   const start = ctx.monotonicNow();
+  let lastRefresh: number | null = null;
+  let refreshFailShown = false;
   for (;;) {
     const p = await ctx.anyone.probe(address);
     if (p.up) {
@@ -120,6 +130,20 @@ async function waitForSite(ctx: Ctx, address: string, keptKeys: boolean): Promis
       return false;
     }
     ctx.io.out(`    still waiting (${Math.round(elapsed / 1000)} s): ${p.detail}`);
+    const now = ctx.monotonicNow();
+    if (lastRefresh === null || now - lastRefresh >= REFRESH_MIN_INTERVAL_MS) {
+      lastRefresh = now;
+      const r = await ctx.anyone.refreshDescriptor(address);
+      if (r.ok) {
+        ctx.io.out("    asked anon to fetch your site's record again");
+        await ctx.sleep(REFRESH_SETTLE_MS);
+        continue;
+      }
+      if (!refreshFailShown) {
+        refreshFailShown = true;
+        ctx.io.out(`    could not ask anon to fetch your site's record again (${r.detail}); waiting as usual`);
+      }
+    }
     await ctx.sleep(SITE_POLL_MS);
   }
 }

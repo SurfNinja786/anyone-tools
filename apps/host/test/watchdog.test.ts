@@ -19,6 +19,7 @@ import {
   type WatchdogState,
 } from "../src/watchdog";
 import { makeAnyoneNet } from "../src/wire";
+import { REFRESH_SETTLE_MS } from "../src/system/anon-control";
 import { FakeSys } from "./helpers/fake-sys";
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
@@ -41,6 +42,12 @@ function world(opts: {
   restartTimesOut?: boolean;
   /** Units whose config check fails, with the reason. */
   badConfig?: Record<string, string>;
+  /**
+   * Each descriptor refresh's answer, in order (true: anon accepted HSFETCH), recorded as
+   * "refresh:ok" or "refresh:fail" events. Without it, every refresh is "not available" (no
+   * control socket) and is not recorded, so the steps above are unchanged.
+   */
+  refreshes?: boolean[];
 }) {
   const probes = [...opts.probes];
   const events: string[] = [];
@@ -71,6 +78,12 @@ function world(opts: {
       checks.push({ unit, timeoutMs });
       return opts.badConfig?.[unit] ?? null;
     },
+    refresh: async () => {
+      if (!opts.refreshes) return { ok: false, detail: "not available: /run/anon/control (ENOENT)" };
+      const ok = opts.refreshes.shift() ?? false;
+      events.push(`refresh:${ok ? "ok" : "fail"}`);
+      return ok ? { ok, detail: "asked anon to fetch the site's descriptor again" } : { ok, detail: "anon refused HSFETCH: 552 bad" };
+    },
     sleep: async (ms) => {
       events.push(`sleep:${ms}`);
       t += ms;
@@ -86,6 +99,7 @@ function world(opts: {
 }
 
 const DOWN4 = [false, false, false, false];
+const SETTLE = `sleep:${REFRESH_SETTLE_MS}`;
 const BOTH = ["restart:anon@default", "restart:nginx"];
 
 describe("runWatchdog: the spec's four steps", () => {
@@ -169,6 +183,67 @@ describe("runWatchdog: the spec's four steps", () => {
     expect(w.logs.some((l) => l.level === "error" && l.msg.includes("restarting anon@default failed") && l.msg.includes("timed out"))).toBe(true);
     expect(r.result.outcome).toBe("down");
     expect(r.alerted).toBe(true);
+  });
+});
+
+describe("runWatchdog: refreshing a stale descriptor (E2E run 2)", () => {
+  test("down, refresh, then up: recorded as up, no network check, no restart", async () => {
+    const w = world({ probes: [false, false, true], refreshes: [true] });
+    const r = await runWatchdog(w.deps, st());
+    expect(w.events).toEqual(["probe:down", "probe:down", "refresh:ok", SETTLE, "probe:up"]);
+    expect(REFRESH_SETTLE_MS).toBe(10_000);
+    expect(r.result).toEqual({ at: NOW + REFRESH_SETTLE_MS, outcome: "up", detail: "up after refreshing its descriptor: HTTP 200 in 500 ms" });
+    expect(r).toMatchObject({ lastRestartAt: null, restartBackoffMs: 0, networkStreak: 0, alerted: false });
+    expect(w.logs.some((l) => l.level === "info" && l.msg.includes("up after refreshing its descriptor"))).toBe(true);
+  });
+
+  test("up after a refresh inside the backoff window keeps the backoff (the site may be flapping)", async () => {
+    const w = world({ probes: [false, false, true], refreshes: [true] });
+    const r = await runWatchdog(w.deps, st({ lastRestartAt: NOW - 5 * MIN, restartBackoffMs: RESTART_BACKOFF_INITIAL_MS, networkStreak: 3 }));
+    expect(r).toMatchObject({ restartBackoffMs: RESTART_BACKOFF_INITIAL_MS, networkStreak: 0, lastRestartAt: NOW - 5 * MIN });
+  });
+
+  test("down, refresh, still down: on to the network check and restarts, then a refresh before the re-check", async () => {
+    const w = world({ probes: [false, false, false, true], refreshes: [true, true] });
+    const r = await runWatchdog(w.deps, st());
+    expect(w.events).toEqual([
+      "probe:down",
+      "probe:down",
+      "refresh:ok",
+      SETTLE,
+      "probe:down",
+      "network",
+      ...BOTH,
+      `sleep:${RECHECK_DELAY_MS}`,
+      "refresh:ok",
+      SETTLE,
+      "probe:up",
+    ]);
+    expect(r.result.outcome).toBe("recovered");
+  });
+
+  test("a refused refresh: no settle wait and no extra probe", async () => {
+    const w = world({ probes: [false, false, true], refreshes: [false, false] });
+    const r = await runWatchdog(w.deps, st());
+    expect(w.events).toEqual(["probe:down", "probe:down", "refresh:fail", "network", ...BOTH, `sleep:${RECHECK_DELAY_MS}`, "refresh:fail", "probe:up"]);
+    expect(r.result.outcome).toBe("recovered");
+    expect(w.logs.some((l) => l.msg.includes("552 bad"))).toBe(true);
+  });
+
+  test("no refresh before the re-check when nothing was restarted (backoff)", async () => {
+    const w = world({ probes: [false, false, false, false, false], refreshes: [true, true] });
+    await runWatchdog(w.deps, st({ alerts: OFF, lastRestartAt: NOW - MIN, restartBackoffMs: RESTART_BACKOFF_INITIAL_MS }));
+    expect(w.events.filter((e) => e.startsWith("refresh")).length).toBe(1);
+  });
+
+  test("a refresh that throws is treated as refused", async () => {
+    const w = world({ probes: [false, false, true] });
+    w.deps.refresh = async () => {
+      throw new Error("boom");
+    };
+    const r = await runWatchdog(w.deps, st({ alerts: OFF }));
+    expect(r.result.outcome).toBe("recovered");
+    expect(w.logs.some((l) => l.msg.includes("boom"))).toBe(true);
   });
 });
 

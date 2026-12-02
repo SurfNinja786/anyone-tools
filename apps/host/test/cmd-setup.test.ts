@@ -6,6 +6,7 @@ import {
   KEPT_KEYS_NOTE,
   makeSetupCommand,
   PRIVACY_NOTE,
+  REFRESH_MIN_INTERVAL_MS,
   SITE_POLL_MS,
   SITE_WAIT_KEPT_KEYS_MS,
   SITE_WAIT_MS,
@@ -129,7 +130,7 @@ describe("setup", () => {
     const t = makeCtx({ sys, net: keyNet() });
     expect(await setup(t.ctx, yes)).toBe(0);
     expect(t.out.join("\n")).toContain(WATCHDOG_WAIT_NOTE);
-    expect(WATCHDOG_WAIT_NOTE).toBe("Waiting for a watchdog check in progress to finish (up to 16 minutes)...");
+    expect(WATCHDOG_WAIT_NOTE).toBe("Waiting for a watchdog check in progress to finish (up to 17 minutes)...");
   });
 
   test("not root: exits before touching anything", async () => {
@@ -327,7 +328,7 @@ describe("setup: reachability wait with fresh or kept keys (E2E run 1)", () => {
     expect(await setup(t.ctx, yes)).toBe(0);
     const out = t.out.join("\n");
     expect(KEPT_KEYS_NOTE).toBe(
-      "Re-using your existing address: the network may still hand out the old copy of your site's record for 10–15 minutes, so it can take that long to become reachable.",
+      "Re-using your existing address: the network may still hand out the old copy of your site's record, so it can take a few minutes; anyone-host refreshes the record while waiting.",
     );
     expect(out).toContain(KEPT_KEYS_NOTE);
     expect(SITE_WAIT_KEPT_KEYS_MS).toBe(15 * 60_000);
@@ -337,6 +338,68 @@ describe("setup: reachability wait with fresh or kept keys (E2E run 1)", () => {
     expect(out).toContain("old copy of your site's record");
     expect(out).not.toContain("This happens on a slow network");
     expect(out).toContain("sudo anyone-host status");
+  });
+
+  test("kept keys and a stale descriptor: down until anon is asked to re-fetch it, then reachable", async () => {
+    const sys = machine().seedFile(PATHS.hsHostname, `${ADDRESS}\n`, 0o600);
+    let refreshed = 0;
+    const events: string[] = [];
+    const t = makeCtx({
+      sys,
+      net: keyNet(),
+      anyone: {
+        probe: async () => {
+          const up = refreshed > 0;
+          events.push(up ? "probe:up" : "probe:down");
+          return up ? { up, detail: "HTTP 200 in 900 ms" } : { up, detail: "Proxy connection timed out" };
+        },
+        refreshDescriptor: async (a) => {
+          expect(a).toBe(ADDRESS);
+          refreshed++;
+          events.push("refresh");
+          return { ok: true, detail: "asked anon to fetch the site's descriptor again" };
+        },
+      },
+    });
+    expect(await setup(t.ctx, yes)).toBe(0);
+    expect(events).toEqual(["probe:down", "refresh", "probe:up"]);
+    const out = t.out.join("\n");
+    expect(out).toContain("Reachable through the Anyone network (HTTP 200 in 900 ms)");
+    expect(out).toContain("asked anon to fetch your site's record again");
+  });
+
+  test("the refresh runs on the first failed poll and then at most once a minute", async () => {
+    const sys = machine().seedFile(PATHS.hsHostname, `${ADDRESS}\n`, 0o600);
+    const refreshAt: number[] = [];
+    const t = makeCtx({
+      sys,
+      net: keyNet(),
+      anyone: {
+        probe: async () => ({ up: false, detail: "timeout" }),
+        refreshDescriptor: async () => (refreshAt.push(sys.now()), { ok: true, detail: "ok" }),
+      },
+    });
+    expect(await setup(t.ctx, yes)).toBe(0);
+    expect(refreshAt.length).toBeGreaterThan(5);
+    for (let i = 1; i < refreshAt.length; i++) expect(refreshAt[i]! - refreshAt[i - 1]!).toBeGreaterThanOrEqual(REFRESH_MIN_INTERVAL_MS);
+    expect(REFRESH_MIN_INTERVAL_MS).toBe(60_000);
+    expect(t.out.join("\n")).toContain("Not reachable yet after 15 minutes");
+  });
+
+  test("a refresh that is not available is mentioned once, and the wait goes on as before", async () => {
+    const sys = machine().seedFile(PATHS.hsHostname, `${ADDRESS}\n`, 0o600);
+    let probes = 0;
+    const t = makeCtx({
+      sys,
+      net: keyNet(),
+      anyone: {
+        probe: async () => (probes++, { up: false, detail: "timeout" }),
+        refreshDescriptor: async () => ({ ok: false, detail: "not available: /run/anon/control (ENOENT)" }),
+      },
+    });
+    expect(await setup(t.ctx, yes)).toBe(0);
+    expect(probes).toBe(SITE_WAIT_KEPT_KEYS_MS / SITE_POLL_MS + 1);
+    expect(t.out.filter((l) => l.includes("could not ask anon to fetch your site's record again")).length).toBe(1);
   });
 
   test("kept keys and reachable at once: the note, then reachable", async () => {

@@ -10,6 +10,7 @@ import {
 } from "@anyone-tools/hosts-list";
 import type { Net } from "./net";
 import type { Sys } from "./sys";
+import { anonControl, refreshDescriptor, type AnonControlDeps, type RefreshResult } from "./system/anon-control";
 import { ANON_UNIT, isActive } from "./system/systemd";
 import type { NetworkCheck, ProbeResult } from "./watchdog";
 
@@ -49,9 +50,17 @@ export function localClientChecks(sys: Sys, net: Pick<Net, "tcpReachable">): Loc
   };
 }
 
-/** The three things anyone-host asks of the Anyone network, all through anon's SOCKS port. */
+/**
+ * What anyone-host asks of the Anyone network: the first three through anon's SOCKS port, the
+ * descriptor refresh through anon's control socket.
+ */
 export interface AnyoneNet {
   probe(address: string): Promise<ProbeResult>;
+  /**
+   * Asks the local anon to fetch `address`'s descriptor again (HSFETCH), so a stale cached copy
+   * stops making the site look down. Never throws; "not available: ..." without a control socket.
+   */
+  refreshDescriptor(address: string): Promise<RefreshResult>;
   fetchList(): Promise<FetchedHostsList>;
   /** Never throws: "local" (client at fault), "network" (no signer reachable) or "ok". */
   networkCheck(): Promise<NetworkCheck>;
@@ -61,7 +70,14 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function makeAnyoneNet(
   dial: Dial,
-  opts: { local: LocalClientChecks; signers?: readonly string[]; now?: () => Date; log?: (level: LogLevel, msg: string) => void },
+  opts: {
+    local: LocalClientChecks;
+    /** anon's control socket; without it, refreshDescriptor answers "not available". */
+    control?: AnonControlDeps;
+    signers?: readonly string[];
+    now?: () => Date;
+    log?: (level: LogLevel, msg: string) => void;
+  },
 ): AnyoneNet {
   const signers = opts.signers ?? LIVE_SIGNERS;
   const now = opts.now ?? (() => new Date());
@@ -106,6 +122,8 @@ export function makeAnyoneNet(
         return { up: false, detail: message(e) };
       }
     },
+    refreshDescriptor: (address) =>
+      opts.control ? refreshDescriptor(address, opts.control) : Promise.resolve({ ok: false, detail: "not available: no control socket configured" }),
     fetchList: () => fetchTracked(() => {}),
     async networkCheck() {
       const fault = await localFault();
@@ -133,8 +151,9 @@ export function makeAnyoneNet(
 
 /**
  * The AnyoneNet the commands use (main.ts builds Ctx.anyone with it): dials through `net.dial`
- * (anon's SOCKS port), with the real local-client checks from localClientChecks(sys, net).
+ * (anon's SOCKS port), with the real local-client checks from localClientChecks(sys, net) and
+ * anon's real control socket.
  */
 export function hostAnyoneNet(sys: Sys, net: Net, log?: (level: LogLevel, msg: string) => void): AnyoneNet {
-  return makeAnyoneNet(net.dial, { local: localClientChecks(sys, net), log });
+  return makeAnyoneNet(net.dial, { local: localClientChecks(sys, net), control: anonControl(sys), log });
 }

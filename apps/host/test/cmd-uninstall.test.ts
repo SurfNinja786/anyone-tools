@@ -392,7 +392,7 @@ describe("uninstall", () => {
     const t = makeCtx({ sys });
     expect(await uninstallCommand(t.ctx, parseArgs(["uninstall", "--yes"]))).toBe(0);
     expect(t.out.join("\n")).toContain(WATCHDOG_WAIT_NOTE);
-    expect(WATCHDOG_WAIT_NOTE).toBe("Waiting for a watchdog check in progress to finish (up to 16 minutes)...");
+    expect(WATCHDOG_WAIT_NOTE).toBe("Waiting for a watchdog check in progress to finish (up to 17 minutes)...");
   });
 
   test("needs root", async () => {

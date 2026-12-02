@@ -42,6 +42,8 @@ export function makeCtx(
       throw new Error("no hosts list in this test");
     },
     networkCheck: async () => ({ state: "ok", detail: "hosts list from signer" }),
+    // No control socket by default, so the probe sequences of older tests are unchanged.
+    refreshDescriptor: async () => ({ ok: false, detail: "not available: no control socket in this test" }),
     ...opts.anyone,
   };
   const ctx: Ctx = {

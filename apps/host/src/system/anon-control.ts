@@ -22,6 +22,12 @@ import type { Sys } from "../sys";
 
 /** The whole exchange (cookie read, connect, AUTHENTICATE, HSFETCH). */
 export const REFRESH_TIMEOUT_MS = 5_000;
+/**
+ * HSFETCH only starts the fetch; anon answers 250 at once and fetches in the background (about
+ * 10 s on the real server). Callers wait this long after an accepted refresh before probing again,
+ * so the next probe uses the new descriptor rather than racing it.
+ */
+export const REFRESH_SETTLE_MS = 10_000;
 /** Everything anon may send back over one connection. Our replies are a few bytes each. */
 export const CONTROL_MAX_REPLY_BYTES = 4096;
 /** The control cookie is 32 bytes; anything up to this is read, then checked. */

@@ -3,6 +3,7 @@ import { withHostLock } from "./locks";
 import { WATCHDOG_LOCK } from "./paths";
 import { RESTART_BACKOFF_INITIAL_MS, RESTART_BACKOFF_MAX_MS, type AlertsConfig, type HostState, type WatchdogResult } from "./state";
 import type { Sys } from "./sys";
+import { REFRESH_SETTLE_MS, type RefreshResult } from "./system/anon-control";
 import { ANON_UNIT } from "./system/systemd";
 import { TIMEOUTS, WATCHDOG_TIMEOUT_START_MIN, WATCHDOG_WORST_CASE_MS } from "./system/timeouts";
 
@@ -50,6 +51,11 @@ export const RESTART_UNITS: readonly RestartUnit[] = [ANON, NGINX];
 export interface WatchdogDeps {
   /** One fetch of the site through SOCKS (60 s timeout), reading only the status line. */
   probe: () => Promise<ProbeResult>;
+  /**
+   * Asks the local anon to fetch the site's descriptor again (HSFETCH on its control socket,
+   * 5 s deadline). A throw counts as refused.
+   */
+  refresh: () => Promise<RefreshResult>;
   /** Is the Anyone network reachable, and is the local client healthy? Must not throw. */
   networkCheck: () => Promise<NetworkCheck>;
   /** `systemctl restart <unit>` with this deadline. A timeout must throw (run's ExecError does). */
@@ -102,6 +108,23 @@ async function probeWithRetry(deps: WatchdogDeps): Promise<ProbeResult> {
   return r;
 }
 
+/**
+ * Asks anon to re-fetch the descriptor (E2E run 2: anon's client can keep a stale copy whose intro
+ * points are dead, and then every probe fails while the site itself is fine). True when anon
+ * accepted; then this waits REFRESH_SETTLE_MS, so anon has the new copy before the next probe.
+ */
+async function refreshDescriptor(deps: WatchdogDeps): Promise<boolean> {
+  let r: RefreshResult;
+  try {
+    r = await deps.refresh();
+  } catch (e) {
+    r = { ok: false, detail: message(e) };
+  }
+  deps.log("info", `descriptor refresh: ${r.detail}`);
+  if (r.ok) await deps.sleep(REFRESH_SETTLE_MS);
+  return r.ok;
+}
+
 /** True when `since` is in [0, window). A negative delta (the clock stepped back) never counts. */
 function within(now: number, at: number | null, windowMs: number): boolean {
   if (at === null) return false;
@@ -121,7 +144,9 @@ const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
 
 /**
  * The spec's watchdog, once:
- * 1. Fetch the site (one retry); up: record it and stop.
+ * 1. Fetch the site (one retry); up: record it and stop. Down: ask anon to fetch the site's
+ *    descriptor again (HSFETCH); when it accepts, wait REFRESH_SETTLE_MS and fetch once more. Up
+ *    then: record "up after refreshing its descriptor" and stop, with no restart.
  * 2. Down: check the network. "network" (signers unreachable, local client healthy): log it, no
  *    restart, no alert; after NETWORK_STREAK_LIMIT such runs in a row, the next one is handled as
  *    a local-client fault instead. "local" (SOCKS refused, anon@default not active): restart anon
@@ -129,7 +154,8 @@ const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
  * 3. Restart, unless the last restart was less than restartBackoffMs ago (30 min, doubled after
  *    each restart that did not help, at most 4 h; a restart that fixed the site keeps at least 30 min;
  *    reset only once the site has stayed up for a whole window). Wait 2 minutes after
- *    a restart, then fetch again (one retry). A skipped restart still gets the re-check. Each
+ *    a restart, refresh the descriptor again (the restarted anon fetches it at once, possibly
+ *    the stale copy), then fetch again (one retry). A skipped restart still gets the re-check. Each
  *    unit's config is checked first (anon --verify-config, nginx -t); a unit whose config is
  *    invalid is not restarted, and if none is restarted the run goes on like a skipped restart.
  *    One warning gives the cause and the decision: "restarting <units>" only for units that will
@@ -158,6 +184,15 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
     networkStreak = 0;
     restartBackoffMs = stayedUp(deps.now(), state) ? 0 : state.restartBackoffMs;
     return done("up", first.detail);
+  }
+  if (await refreshDescriptor(deps)) {
+    const again = await probeOnce(deps);
+    if (again.up) {
+      deps.log("info", `site up after refreshing its descriptor: ${again.detail}`);
+      networkStreak = 0;
+      restartBackoffMs = stayedUp(deps.now(), state) ? 0 : state.restartBackoffMs;
+      return done("up", `up after refreshing its descriptor: ${again.detail}`);
+    }
   }
 
   const network = await deps.networkCheck();
@@ -225,6 +260,7 @@ export async function runWatchdog(deps: WatchdogDeps, state: WatchdogState): Pro
     if (restarted.length > 0) {
       lastRestartAt = restartAt;
       await deps.sleep(RECHECK_DELAY_MS);
+      await refreshDescriptor(deps);
     }
   }
   /** Nothing was restarted (backoff, or every config invalid): handled like a skipped restart. */
@@ -301,7 +337,7 @@ export async function withWatchdogLock<T>(sys: Sys, log: (level: LogLevel, msg: 
 
 /**
  * What setup and uninstall print while they wait for a watchdog run in progress: the run's worst
- * case, rounded up to whole minutes (16 min for 928 s).
+ * case, rounded up to whole minutes (17 min for 1018 s).
  */
 export const WATCHDOG_WAIT_NOTE = `Waiting for a watchdog check in progress to finish (up to ${Math.ceil(WATCHDOG_WORST_CASE_MS / 60_000)} minutes)...`;
 
