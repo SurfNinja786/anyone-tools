@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../src/hash";
-import { renderInstallScript, signSums } from "../src/release";
+import { releaseKeyFingerprint, renderInstallScript, signSums } from "../src/release";
 import { formatSha256Sums } from "../src/update";
 import { RELEASE_PUBLIC_KEY_PLACEHOLDER } from "../src/version";
 
@@ -97,6 +97,8 @@ describe("install.sh with OpenSSL 3", () => {
     expect(r.err).toBe("");
     expect(r.code).toBe(0);
     expect(r.out).toContain("The release signature is valid.");
+    // The same fingerprint sign-release.ts prints for the README, computed here by the shell.
+    expect(r.out).toContain(`Release key fingerprint: ${releaseKeyFingerprint(PUB)}`);
     expect(r.out).toContain("Next step: sudo anyone-host setup");
     expect(sha256Hex(new Uint8Array(await readFile(join(target, "anyone-host"))))).toBe(sha256Hex(BINARY));
     expect((await stat(join(target, "anyone-host"))).mode & 0o777).toBe(0o755);
@@ -197,16 +199,27 @@ describe("install.sh without a usable openssl", () => {
 });
 
 describe("install.sh, other cases", () => {
-  test("a build without a release key refuses unless --skip-signature-check", async () => {
+  test("a build without a release key refuses, and does not suggest --skip-signature-check", async () => {
     files = signedRelease();
     const target = join(dir, "unset/bin");
     const r = await install(target, { script: unsetScript });
     expect(r.code).toBe(1);
     expect(r.err).toContain("built without a release signing key");
+    expect(r.err).toContain("Download install.sh from the official release page.");
+    expect(r.err).not.toContain("--skip-signature-check");
     expect(await installed(target)).toBe(false);
-    const ok = await install(target, { script: unsetScript, args: ["--skip-signature-check"] });
-    expect(ok.code).toBe(0);
-    expect(await installed(target)).toBe(true);
+  });
+
+  test("a build without a release key refuses --skip-signature-check too", async () => {
+    files = { [NAME]: BINARY_TEXT, SHA256SUMS: GOOD_SUMS };
+    const target = join(dir, "unsetskip/bin");
+    const r = await install(target, { script: unsetScript, args: ["--skip-signature-check"] });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain(
+      "This copy of install.sh has no release key, so it cannot be trusted at all. Download install.sh from the official release page.",
+    );
+    expect(r.out).not.toContain("Downloading");
+    expect(await installed(target)).toBe(false);
   });
 
   test.skipIf(!Bun.which("wget"))("without curl it falls back to wget --https-only and still checks the download (final review M4)", async () => {
@@ -259,6 +272,15 @@ describe("install.sh, other cases", () => {
     expect(text).toContain('REPO="someone/anyone-tools"');
     expect(text).toContain(`RELEASE_KEY_HEX="${PUB}"`);
     expect(text).not.toMatch(/__[A-Z_]+__/);
+  });
+
+  test.skipIf(!Bun.which("openssl"))("the fingerprint check in install.md gives the same fingerprint as sign-release.ts", async () => {
+    const guide = await readFile(join(import.meta.dir, "../../../docs/host/install.md"), "utf8");
+    const command = guide.split("\n").map((l) => l.trim()).find((l) => l.startsWith("sed -n 's/^RELEASE_KEY_SPKI="));
+    expect(command).toBeDefined();
+    const p = Bun.spawn(["sh", "-c", command!], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    expect((await new Response(p.stdout).text()).split(" ")[0]).toBe(releaseKeyFingerprint(PUB));
+    expect(await p.exited).toBe(0);
   });
 
   test.skipIf(!Bun.which("shellcheck"))("shellcheck finds nothing", async () => {

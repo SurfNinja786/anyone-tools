@@ -2,7 +2,7 @@ import { constants, lstatSync, unlinkSync, type Stats } from "node:fs";
 import { lchown, link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { posix } from "node:path";
-import { DEFAULT_KILL_GRACE_MS, DEFAULT_LOCK_TIMEOUT_MS, isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type FileWriter, type Sys } from "./sys";
+import { DEFAULT_KILL_GRACE_MS, DEFAULT_LOCK_TIMEOUT_MS, HARD_LINK_REFUSED, isNotFound, sysError, type ExecOptions, type ExecResult, type FileInfo, type FileWriter, type Sys } from "./sys";
 
 const { O_WRONLY, O_RDONLY, O_CREAT, O_TRUNC, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = constants;
 /** O_NONBLOCK so a FIFO planted at the path cannot hang us; it has no effect on regular files. */
@@ -49,7 +49,7 @@ function expectedUnder(path: string, within: string): string | null {
  * Opens `path` O_NOFOLLOW for reading and requires a regular file. With `within`, the opened
  * descriptor's real path must be the expected one, or a parent was swapped: EXDEV.
  */
-async function openRegularNoFollow(path: string, within?: string): Promise<{ fh: Handle; size: number }> {
+async function openRegularNoFollow(path: string, within?: string): Promise<{ fh: Handle; size: number; st: Stats }> {
   const expected = within === undefined ? null : expectedUnder(path, within);
   if (within !== undefined && expected === null) throw sysError("EXDEV", path, `not inside ${within}; changed during publish`);
   const fh = await open(path, READ_FLAGS); // ELOOP on a symlink
@@ -60,7 +60,7 @@ async function openRegularNoFollow(path: string, within?: string): Promise<{ fh:
     const s = await fh.stat();
     if (s.isDirectory()) throw sysError("EISDIR", path, "is a directory");
     if (!s.isFile()) throw sysError("EINVAL", path, "not a regular file");
-    return { fh, size: Number(s.size) };
+    return { fh, size: Number(s.size), st: s };
   } catch (e) {
     await fh.close();
     throw e;
@@ -97,11 +97,15 @@ async function copyFileNoFollow(
   src: string,
   dst: string,
   mode: number,
-  opts: { within?: string; maxBytes?: number } = {},
+  opts: { within?: string; maxBytes?: number; owner?: number } = {},
 ): Promise<number> {
   const max = opts.maxBytes ?? Number.POSITIVE_INFINITY;
-  const { fh: from, size } = await openRegularNoFollow(src, opts.within);
+  const { fh: from, size, st } = await openRegularNoFollow(src, opts.within);
   try {
+    // From the descriptor's fstat, not the path: this is the inode we are about to read.
+    if (opts.owner !== undefined && st.uid !== opts.owner && (st.nlink > 1 || (st.mode & 0o004) === 0)) {
+      throw sysError("EPERM", src, HARD_LINK_REFUSED);
+    }
     if (size > max) throw sysError("EFBIG", src, `file is over ${max} bytes`);
     const to = await open(dst, CREATE_FLAGS, mode); // EEXIST for anything already there
     let total = 0;

@@ -18,8 +18,13 @@ export const PATHS = {
   anonControlCookie: "/run/anon/control.authcookie",
   hsDir: "/var/lib/anon/anyone-site",
   hsHostname: "/var/lib/anon/anyone-site/hostname",
-  aptKey: "/etc/apt/trusted.gpg.d/anon.asc",
+  /** Only trusted for Anyone's source (signed-by=), unlike a key in trusted.gpg.d. */
+  aptKey: "/etc/apt/keyrings/anon.asc",
+  /** Where older releases kept the key; setup removes it there when it is exactly Anyone's key. */
+  aptKeyLegacy: "/etc/apt/trusted.gpg.d/anon.asc",
   aptSource: "/etc/apt/sources.list.d/anon.list",
+  /** Pins Anyone's repository to the anon packages only. */
+  aptPref: "/etc/apt/preferences.d/anon.pref",
   webRoot: "/var/www/anyone-site",
   releasesDir: "/var/www/anyone-site/releases",
   currentLink: "/var/www/anyone-site/current",

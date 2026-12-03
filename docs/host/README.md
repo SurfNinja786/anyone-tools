@@ -16,6 +16,18 @@ Read these in order the first time:
 3. [Back up your site keys](keys.md) (do this on day one)
 4. [Give your site a short name](naming.md)
 
+### Values to check the installer with
+
+[Install anyone-host](install.md#check-the-installer-yourself-recommended) shows how to use these to
+check that your copy of install.sh is the real one:
+
+    Installer SHA-256: (filled in at first release)
+    Release key fingerprint: (filled in at first release)
+
+<!-- Release-time step: copy both values from the output of
+     bun apps/host/scripts/sign-release.ts --key <file>, and update them whenever install.sh or
+     the release key changes. -->
+
 When you need them:
 
 - [Phone alerts when the site is down](alerts.md)

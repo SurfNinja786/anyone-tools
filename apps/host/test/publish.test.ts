@@ -145,6 +145,35 @@ describe("publishSite", () => {
     expect(await sys.exists(PUBLISH_LOCK)).toBe(false);
   });
 
+  test("a hard link to a file the site owner does not own is refused, even where fs.protected_hardlinks=0", async () => {
+    const sys = src().seedFile("/etc/shadow", "root:secret", 0o640);
+    for (const p of ["/home/me/site", "/home/me/site/index.html", "/home/me/site/img", "/home/me/site/img/a.png"]) await sys.chown(p, 1000, 1000);
+    // After the scan, the user who owns the site folder hard-links /etc/shadow over a file.
+    await sys.link("/etc/shadow", "/home/me/site/notes.txt");
+    const copied: (number | undefined)[] = [];
+    const realCopy = sys.copyFileNoFollow.bind(sys);
+    sys.copyFileNoFollow = async (s: string, d: string, m: number, o?: { within?: string; maxBytes?: number; owner?: number }) => {
+      copied.push(o?.owner);
+      return realCopy(s, d, m, o);
+    };
+    const err = await publishSite(sys, "/home/me/site", { now: T0 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PublishError);
+    expect((err as Error).message).toBe(
+      "notes.txt is a hard link to a file owned by another user, or is not readable by everyone; anyone-host will not publish it",
+    );
+    expect(copied.every((o) => o === 1000)).toBe(true); // the site folder's owner
+    expect(await sys.readdir(PATHS.releasesDir)).toEqual([]); // no staging folder left
+    expect(await sys.exists(PATHS.currentLink)).toBe(false);
+  });
+
+  test("hard links between the site owner's own files publish normally", async () => {
+    const sys = src();
+    for (const p of ["/home/me/site", "/home/me/site/index.html", "/home/me/site/img", "/home/me/site/img/a.png"]) await sys.chown(p, 1000, 1000);
+    await sys.link("/home/me/site/index.html", "/home/me/site/copy.html");
+    const r = await publishSite(sys, "/home/me/site", { now: T0 });
+    expect(r.files).toBe(3);
+  });
+
   test("a file that shrank since the walk is refused", async () => {
     const sys = src();
     const tree = await walkSource(sys, "/home/me/site");

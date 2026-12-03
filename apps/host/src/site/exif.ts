@@ -7,6 +7,9 @@ export const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
 const MAX_IFD_ENTRIES = 512;
 const MAX_JPEG_SEGMENTS = 1024;
 const MAX_PNG_CHUNKS = 10_000;
+const MAX_RIFF_CHUNKS = 10_000;
+/** rawScanHasGps parses at most this many Exif blocks; real files carry one or two. */
+const MAX_RAW_EXIF_HITS = 16;
 const MAX_INFLATED_BYTES = 1 << 20;
 /** Across every compressed chunk of one image, so many small bombs cannot add up to gigabytes of work. */
 const MAX_TOTAL_INFLATED_BYTES = 4 << 20;
@@ -19,6 +22,10 @@ const XMP_GPS = /:GPS(?:Latitude|Longitude)\b/i;
 const EXIF_HEADER = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]; // "Exif\0\0"
 const XMP_HEADER = "http://ns.adobe.com/xap/1.0/\0";
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const TIFF_LE = [0x49, 0x49, 0x2a, 0x00]; // "II*\0"
+const TIFF_BE = [0x4d, 0x4d, 0x00, 0x2a]; // "MM\0*"
+const RIFF = [0x52, 0x49, 0x46, 0x46]; // "RIFF"
+const WEBP = [0x57, 0x45, 0x42, 0x50]; // "WEBP"
 
 const startsWith = (b: Uint8Array, prefix: number[]) => b.length >= prefix.length && prefix.every((v, i) => b[i] === v);
 const latin1 = (b: Uint8Array) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("latin1");
@@ -161,10 +168,80 @@ export function pngHasGps(b: Uint8Array): GpsCheck {
   return worst(result, "unreadable");
 }
 
-/** null: not a JPEG or PNG. Larger than MAX_IMAGE_BYTES: unreadable, never parsed. */
-export function imageHasGps(b: Uint8Array): GpsCheck | null {
+/**
+ * Walks a WebP's RIFF chunks (4-char id, little-endian u32 size, data padded to an even length),
+ * checking EXIF (TIFF, sometimes after "Exif\0\0") and "XMP " (XMP text). Anything that does not
+ * parse as RIFF/WEBP is unreadable.
+ */
+export function webpHasGps(b: Uint8Array): GpsCheck {
+  if (b.length < 12 || !startsWith(b, RIFF) || !startsWith(b.subarray(8), WEBP)) return "unreadable";
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const declared = 8 + dv.getUint32(4, true);
+  if (declared > b.length) return "unreadable"; // truncated
+  let result: GpsCheck = "none";
+  let i = 12;
+  for (let n = 0; n < MAX_RIFF_CHUNKS; n++) {
+    if (i === declared) return result;
+    if (i + 8 > declared) return worst(result, "unreadable");
+    const id = latin1(b.subarray(i, i + 4));
+    const len = dv.getUint32(i + 4, true);
+    if (i + 8 + len > declared) return worst(result, "unreadable");
+    const data = b.subarray(i + 8, i + 8 + len);
+    if (id === "EXIF") result = worst(result, tiffHasGps(startsWith(data, EXIF_HEADER) ? data.subarray(6) : data));
+    else if (id === "XMP " && XMP_GPS.test(latin1(data))) result = "gps";
+    i += 8 + len + (len & 1);
+    // A final odd-sized chunk may omit its pad byte.
+    if (i === declared + 1) return result;
+  }
+  return worst(result, "unreadable");
+}
+
+/**
+ * For formats with no parser here (HEIC, HEIF, AVIF, JPEG XL, which keep Exif in ISOBMFF items or
+ * boxes): searches the bytes for "Exif\0\0" followed by a TIFF header and checks each block found
+ * (at most MAX_RAW_EXIF_HITS), and checks the whole file's text for XMP GPS tags. "unreadable"
+ * when an Exif block was found but none of them could be read.
+ */
+export function rawScanHasGps(b: Uint8Array): GpsCheck {
+  const buf = Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+  const marker = Buffer.from(EXIF_HEADER);
+  let found = 0;
+  let readable = false;
+  for (let at = buf.indexOf(marker); at >= 0 && found < MAX_RAW_EXIF_HITS; at = buf.indexOf(marker, at + 1)) {
+    const block = b.subarray(at + EXIF_HEADER.length);
+    if (!startsWith(block, TIFF_LE) && !startsWith(block, TIFF_BE)) continue;
+    found++;
+    const r = tiffHasGps(block);
+    if (r === "gps") return "gps";
+    if (r === "none") readable = true;
+  }
+  if (XMP_GPS.test(latin1(b))) return "gps";
+  return found > 0 && !readable ? "unreadable" : "none";
+}
+
+/** A whole TIFF file: its IFDs, and XMP text (tag 700) anywhere in it. */
+function tiffFileHasGps(b: Uint8Array): GpsCheck {
+  const r = tiffHasGps(b);
+  return r !== "gps" && XMP_GPS.test(latin1(b)) ? "gps" : r;
+}
+
+/** File names imageHasGps knows how to check (and scan.ts sends it). */
+export const IMAGE_NAME = /\.(?:jpe?g|png|webp|tiff?|heic|heif|avif|jxl)$/i;
+
+/**
+ * Checks an image for location data. JPEG and PNG are recognised by their first bytes, WebP and
+ * TIFF by their first bytes or `name`. Any other file `name` matches IMAGE_NAME for (HEIC, HEIF,
+ * AVIF, JPEG XL, or a .jpg that is not really a JPEG) gets rawScanHasGps.
+ * null: not an image (no known signature and no image name). Larger than MAX_IMAGE_BYTES:
+ * unreadable, never parsed.
+ */
+export function imageHasGps(b: Uint8Array, name = ""): GpsCheck | null {
   if (b.length > MAX_IMAGE_BYTES) return "unreadable";
   if (startsWith(b, [0xff, 0xd8])) return jpegHasGps(b);
   if (startsWith(b, PNG_SIGNATURE)) return pngHasGps(b);
+  const ext = /\.([^./]+)$/.exec(name)?.[1]?.toLowerCase() ?? "";
+  if (startsWith(b, RIFF) || ext === "webp") return webpHasGps(b);
+  if (startsWith(b, TIFF_LE) || startsWith(b, TIFF_BE) || ext === "tif" || ext === "tiff") return tiffFileHasGps(b);
+  if (IMAGE_NAME.test(name)) return rawScanHasGps(b);
   return null;
 }

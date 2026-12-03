@@ -10,6 +10,9 @@ const HS_SECRET_KEY_NAME = "hs_ed25519_secret_key";
 /** A UTC timestamp, plus a zero-padded counter for a second publish in the same second, so names sort by age. */
 const RELEASE_ID = /^\d{8}T\d{6}Z(?:-\d{3})?$/;
 
+/** After the file name, when copyFileNoFollow's `owner` check refuses a file (troubleshooting.md quotes it). */
+export const HARD_LINK_TEXT = "is a hard link to a file owned by another user, or is not readable by everyone; anyone-host will not publish it";
+
 export class PublishError extends Error {
   constructor(message: string) {
     super(message);
@@ -44,7 +47,9 @@ export function releaseId(now: number): string {
  * published is exactly what was scanned; `src` is then unused. Every file is copied from the
  * resolved root with copyFileNoFollow(…, { within: root }): a file or parent folder swapped for a
  * symlink after the walk, or a file whose size changed, is a SourceChangedError, and nothing is
- * published. Dot files and folders are skipped. The copy, the swap and the pruning run under PUBLISH_LOCK.
+ * published. `owner` is the resolved root's uid: a file someone else owns that has a second hard
+ * link, or that not everyone may read, is a PublishError (a hard link to /etc/shadow, say, made
+ * after the scan on a host with fs.protected_hardlinks=0). Dot files and folders are skipped. The copy, the swap and the pruning run under PUBLISH_LOCK.
  */
 export async function publishSite(
   sys: Sys,
@@ -70,6 +75,11 @@ export async function publishSite(
     const list = escaping.map((e) => `${sanitizeLogLine(e.rel)} -> ${sanitizeLogLine(e.target ?? "")}`).join(", ");
     throw new PublishError(`refusing to publish: ${SYMLINK_RULE}: ${list}`);
   }
+
+  // Files are copied only if this user owns them, or if they have one link and everyone may read them.
+  const rootInfo = await sys.stat(root);
+  if (rootInfo?.type !== "dir") throw new SourceChangedError(".", "ENOTDIR");
+  const owner = rootInfo.uid;
 
   return withHostLock(
     sys,
@@ -117,8 +127,11 @@ export async function publishSite(
           else {
             let n: number;
             try {
-              n = await sys.copyFileNoFollow(posix.join(root, e.rel), to, 0o644, { within: root, maxBytes: e.size });
+              n = await sys.copyFileNoFollow(posix.join(root, e.rel), to, 0o644, { within: root, maxBytes: e.size, owner });
             } catch (err) {
+              if ((err as { code?: unknown } | null)?.code === "EPERM") {
+                throw new PublishError(`${sanitizeLogLine(e.rel)} ${HARD_LINK_TEXT}`);
+              }
               throw asSourceChanged(err, e.rel);
             }
             if (n !== e.size) throw new SourceChangedError(e.rel, "ECHANGED"); // it shrank

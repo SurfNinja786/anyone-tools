@@ -445,6 +445,45 @@ for (const impl of impls) {
       });
     });
 
+    describe("copyFileNoFollow `owner` (the hard-link guard)", () => {
+      // No chown is needed: the test owns every file it makes, so a different `owner` stands in
+      // for a site owner who is not the file's owner (as with a hard link to /etc/shadow).
+      const ids = async (rel: string) => {
+        const me = (await sys.stat(p(rel)))!.uid;
+        return { me, other: me === 65534 ? 65533 : 65534 };
+      };
+
+      test("a hard-linked file owned by someone other than `owner` is refused with EPERM and nothing is created", async () => {
+        await sys.writeFile(p("victim"), "secret", 0o644);
+        await sys.link(p("victim"), p("src"));
+        const { other } = await ids("src");
+        await expect(sys.copyFileNoFollow(p("src"), p("dst"), 0o644, { owner: other })).rejects.toMatchObject({ code: "EPERM" });
+        expect(await sys.exists(p("dst"))).toBe(false);
+      });
+
+      test("a hard-linked file owned by `owner` is copied", async () => {
+        await sys.writeFile(p("a"), "mine", 0o644);
+        await sys.link(p("a"), p("src"));
+        const { me } = await ids("src");
+        expect(await sys.copyFileNoFollow(p("src"), p("dst"), 0o644, { owner: me })).toBe(4);
+      });
+
+      test("a file others cannot read, owned by someone other than `owner`, is refused with EPERM", async () => {
+        await sys.writeFile(p("src"), "private", 0o640);
+        const { me, other } = await ids("src");
+        await expect(sys.copyFileNoFollow(p("src"), p("dst"), 0o644, { owner: other })).rejects.toMatchObject({ code: "EPERM" });
+        expect(await sys.exists(p("dst"))).toBe(false);
+        // Its own owner may publish it (the scan warns about private files separately).
+        expect(await sys.copyFileNoFollow(p("src"), p("dst"), 0o644, { owner: me })).toBe(7);
+      });
+
+      test("a normal file (one link, readable by everyone) is copied whoever owns it", async () => {
+        await sys.writeFile(p("src"), "public", 0o644);
+        const { other } = await ids("src");
+        expect(await sys.copyFileNoFollow(p("src"), p("dst"), 0o644, { owner: other })).toBe(6);
+      });
+    });
+
     describe("link", () => {
       test("adds a second name for the same file; the original can then go", async () => {
         await sys.writeFile(p("a"), "data", 0o600);

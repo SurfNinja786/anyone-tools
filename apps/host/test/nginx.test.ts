@@ -29,6 +29,12 @@ describe("nginxSiteConfig", () => {
     expect(conf).toContain('add_header Referrer-Policy "no-referrer" always;');
     expect(conf).toContain('add_header X-Content-Type-Options "nosniff" always;');
   });
+  test("directory redirects are relative, so they never reveal the local port (/blog -> /blog/, not http://host:8091/blog/)", () => {
+    expect(conf).toContain("absolute_redirect off;");
+    // Inside the server block, before the locations (nginx 1.11.8 and later know it).
+    expect(conf.indexOf("absolute_redirect off;")).toBeGreaterThan(conf.indexOf("server {"));
+    expect(conf.indexOf("absolute_redirect off;")).toBeLessThan(conf.indexOf("location"));
+  });
   test("dotfiles are a plain 404 and the root is the current release", () => {
     expect(conf).toContain("location ~ /\\. { return 404; }");
     expect(conf).toContain(`root ${PATHS.currentLink};`);

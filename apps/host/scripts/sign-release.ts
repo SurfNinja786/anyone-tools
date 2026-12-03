@@ -11,9 +11,10 @@
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { parsePrivateKeyFile, publicKeyHexFromSeed, signSums } from "../src/release";
+import { sha256Hex } from "../src/hash";
+import { parsePrivateKeyFile, publicKeyHexFromSeed, releaseKeyFingerprint, signSums } from "../src/release";
 import { SIGNATURE_ASSET, verifySignature } from "../src/update";
-import { RELEASE_PUBLIC_KEY, RELEASE_PUBLIC_KEY_PLACEHOLDER } from "../src/version";
+import { RELEASE_PUBLIC_KEY, RELEASE_PUBLIC_KEY_PLACEHOLDER, REPO, REPO_PLACEHOLDER } from "../src/version";
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
 const DIST = join(REPO_ROOT, "dist");
@@ -22,12 +23,17 @@ export interface SignOptions {
   keyFile: string;
   distDir: string;
   expectedPublicKey: string;
+  /** REPO from version.ts: signing refuses while it is the placeholder. */
+  repo: string;
   out: (line: string) => void;
 }
 
 export async function signRelease(o: SignOptions): Promise<void> {
   if (o.expectedPublicKey === RELEASE_PUBLIC_KEY_PLACEHOLDER) {
     throw new Error("RELEASE_PUBLIC_KEY is unset in apps/host/src/version.ts; set it to the key's public half first (--generate prints it)");
+  }
+  if (o.repo === REPO_PLACEHOLDER) {
+    throw new Error(`REPO is still "${REPO_PLACEHOLDER}" in apps/host/src/version.ts; set it to the real owner/name, rebuild, then sign`);
   }
   const mode = (await stat(o.keyFile)).mode & 0o777;
   if (mode & 0o077) throw new Error(`${o.keyFile} can be read by other users (mode ${mode.toString(8)}); run chmod 600 on it first`);
@@ -43,10 +49,21 @@ export async function signRelease(o: SignOptions): Promise<void> {
   } catch {
     throw new Error(`${sumsPath} is missing; run the build first`);
   }
+  const installPath = join(o.distDir, "install.sh");
+  let install: Uint8Array;
+  try {
+    install = new Uint8Array(await readFile(installPath));
+  } catch {
+    throw new Error(`${installPath} is missing; run the build first`);
+  }
   const sig = signSums(sums, seed);
   if (!verifySignature(sums, sig, o.expectedPublicKey)) throw new Error("the new signature does not verify; nothing was written");
   await writeFile(join(o.distDir, SIGNATURE_ASSET), sig);
   o.out(`Signed ${sumsPath} with key ${pub}: wrote ${join(o.distDir, SIGNATURE_ASSET)} (64 bytes).`);
+  o.out("");
+  o.out("Copy these two lines into the release notes and the install section of docs/host/README.md:");
+  o.out(`Installer SHA-256: ${sha256Hex(install)}`);
+  o.out(`Release key fingerprint: ${releaseKeyFingerprint(pub)}`);
 }
 
 export interface GenerateOptions {
@@ -105,7 +122,7 @@ if (import.meta.main) {
     const gen = value("--generate");
     const key = value("--key");
     if (gen) await generateKey({ keyFile: gen, repoRoot: REPO_ROOT, out });
-    else if (key) await signRelease({ keyFile: key, distDir: value("--dist") ?? DIST, expectedPublicKey: RELEASE_PUBLIC_KEY, out });
+    else if (key) await signRelease({ keyFile: key, distDir: value("--dist") ?? DIST, expectedPublicKey: RELEASE_PUBLIC_KEY, repo: REPO, out });
     else {
       console.error(USAGE);
       process.exit(2);

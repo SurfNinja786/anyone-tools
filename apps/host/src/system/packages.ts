@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { sha256Hex } from "../hash";
 import { type HttpsResponse, type Net, NetError } from "../net";
 import { PATHS } from "../paths";
@@ -37,6 +38,20 @@ export function aptSourceLine(codename: string): string {
   return `deb [signed-by=${PATHS.aptKey}] ${ANON_REPO_URL} anon-live-${codename} main\n`;
 }
 
+/**
+ * An apt pin: Anyone's repository may supply only the anon packages (its Packages list holds just
+ * anon and anon-geoipdb), so a compromised repository cannot replace any other package.
+ */
+export const APT_PREF =
+  "# Written by anyone-host: Anyone's repository may only supply the anon packages.\n" +
+  "Package: anon anon-geoipdb\n" +
+  "Pin: origin deb.en.anyone.tech\n" +
+  "Pin-Priority: 500\n" +
+  "\n" +
+  "Package: *\n" +
+  "Pin: origin deb.en.anyone.tech\n" +
+  "Pin-Priority: -1\n";
+
 async function sameBytes(sys: Sys, path: string, want: Uint8Array): Promise<boolean> {
   try {
     const have = await sys.readFile(path);
@@ -72,18 +87,46 @@ async function downloadKey(net: Net, sleep: (ms: number) => Promise<void>): Prom
   }
 }
 
+/** Writes `content` (0644) unless the file already holds exactly it. */
+async function writeIfChanged(sys: Sys, path: string, content: string): Promise<void> {
+  const bytes = new TextEncoder().encode(content);
+  if (await sameBytes(sys, path, bytes)) return;
+  await sys.mkdir(posix.dirname(path), 0o755);
+  await writeFileAtomic(sys, path, bytes, 0o644);
+}
+
 /**
- * Adds Anyone's apt key (checked against a pinned SHA-256) and source list. Idempotent.
- * `sleep` (between download retries) is injectable for tests.
+ * Older releases put the key in trusted.gpg.d, where apt trusts it for every source. Removes it
+ * only when it is a regular file (not followed) holding exactly the pinned key; anything else
+ * there belongs to someone else and stays.
+ */
+async function removeLegacyKey(sys: Sys, keySha256: string, log: (line: string) => void): Promise<void> {
+  if ((await sys.stat(PATHS.aptKeyLegacy))?.type !== "file") return;
+  let bytes: Uint8Array;
+  try {
+    bytes = await sys.readFileNoFollow(PATHS.aptKeyLegacy, { maxBytes: 65_536 });
+  } catch {
+    return;
+  }
+  if (sha256Hex(bytes) !== keySha256) return;
+  await sys.rm(PATHS.aptKeyLegacy);
+  log(`Removed the old copy of Anyone's key from ${PATHS.aptKeyLegacy}, where apt trusted it for every package source.`);
+}
+
+/**
+ * Adds Anyone's apt key (checked against a pinned SHA-256) to /etc/apt/keyrings, the source list
+ * and the apt pin, and removes the key's old copy from trusted.gpg.d. Idempotent.
+ * `sleep` (between download retries) is injectable for tests; `log` gets one line per change worth telling.
  */
 export async function ensureAnonRepo(
   sys: Sys,
   net: Net,
   codename: string,
   keySha256: string = ANON_KEY_SHA256,
-  opts: { sleep?: (ms: number) => Promise<void> } = {},
+  opts: { sleep?: (ms: number) => Promise<void>; log?: (line: string) => void } = {},
 ): Promise<void> {
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const log = opts.log ?? (() => {});
   let keyOk = false;
   try {
     keyOk = sha256Hex(await sys.readFile(PATHS.aptKey)) === keySha256;
@@ -100,14 +143,12 @@ export async function ensureAnonRepo(
           `Check https://github.com/anyone-protocol for news of a key change and update anyone-host.`,
       );
     }
-    await sys.mkdir("/etc/apt/trusted.gpg.d", 0o755);
+    await sys.mkdir(posix.dirname(PATHS.aptKey), 0o755);
     await writeFileAtomic(sys, PATHS.aptKey, res.body, 0o644);
   }
-  const line = new TextEncoder().encode(aptSourceLine(codename));
-  if (!(await sameBytes(sys, PATHS.aptSource, line))) {
-    await sys.mkdir("/etc/apt/sources.list.d", 0o755);
-    await writeFileAtomic(sys, PATHS.aptSource, line, 0o644);
-  }
+  await writeIfChanged(sys, PATHS.aptSource, aptSourceLine(codename));
+  await writeIfChanged(sys, PATHS.aptPref, APT_PREF);
+  await removeLegacyKey(sys, keySha256, log);
 }
 
 /** Records the owner's acceptance of the Anyone terms so the anon package's preinst lets it install. */

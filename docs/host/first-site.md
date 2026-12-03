@@ -139,12 +139,13 @@ hide where it loads things from. Review pages you did not write yourself.
 | A web address, then "(an outside address appears in this file; check that nothing loads from it)" | An outside address is written somewhere the checker could not classify: inside a script, in escaped text, or in plain prose. | If it is only text (for example "see https://..."), it is harmless: use `--force`. If a script loads it, remove that. |
 | "more than 20000 addresses; not all were checked" | The file has too many addresses to check them all. | Check the file by hand. |
 | "a tag is too long or malformed to check (N found)" | Part of the page is too long (over 16 KiB inside one tag) or too broken to read safely, so the checker cannot say what it loads. A large inline image or drawing can cause this. | Look at the file. If it is your own large image or drawing, use `--force`. |
-| "has GPS location data: it can show where the photo was taken" | Phone photos often record where they were taken. Publishing one can show where you live. | Remove the location, for example with `exiftool -gps:all= photo.jpg`, or use another photo. |
+| "has GPS location data: it can show where the photo was taken" | Phone photos often record where they were taken. Publishing one can show where you live. anyone-host checks JPEG, PNG, WebP, TIFF, HEIC, HEIF, AVIF and JPEG XL photos. | Remove the location, for example with `exiftool -gps:all= photo.jpg`, or use another photo. |
 | "hidden files are never served and often hold private data (passwords, drafts)" | The folder has a hidden file or folder (its name starts with `.`). It is not published. | Move it out of the folder. |
 | "a .git folder holds your whole edit history; it is never served, but keep it out of the site folder" | The folder is a git repository. Not published, but easy to publish by mistake with other tools. | Publish a copy of the files without `.git`. |
 | "this file is private on disk (mode 600); publishing makes it public" | On disk, only its owner can read the file, which suggests it is private. Published, everyone can. | Make sure it is meant to be public, then `chmod o+r` it, or use `--force`. |
 | "could not check this archive for keys" | A `.tar`, `.gz` or `.tgz` file (or other compressed data) that is too large or too compressed to look inside within safe limits. It might contain a backup of your keys. | Check the archive by hand (`tar -tf file`), then use `--force` if it is fine. |
 | "too large to scan for external links; check it by hand" | A page, style or script over 5 MiB is not checked. | Check it by hand, then use `--force`. |
+| "too large to check for location data; remove its metadata or make it smaller, then publish again" | A photo over 50 MiB is not checked for location data. | Remove its metadata (for example `exiftool -all= photo.jpg`) or save a smaller copy. If you are sure it holds no location, use `--force`. |
 
 ### Refused even with `--force`
 
@@ -159,7 +160,6 @@ hide where it loads things from. Review pages you did not write yourself.
 |---|---|
 | A web address, then "(visitors who click it leave the Anyone network)" | A normal link (`<a href="https://...">`). That is fine: the page loads nothing from it, and the outside site learns about a visitor only if they click. |
 | "its metadata could not be read; check it for location data" | A photo the checker could not read. Check it for location data yourself. |
-| "too large to check for location data" | A photo too large to check. Check it yourself. |
 | A folder, then "can be changed by other users" or "is owned by uid N" | Another account on this server could change files in this folder while anyone-host copies them. Keep the folder in a place only you (or root) can write to. |
 
 To publish anyway, after you have checked the warnings:

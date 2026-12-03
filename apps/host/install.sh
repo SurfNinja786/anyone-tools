@@ -8,6 +8,7 @@
 # The signature check needs OpenSSL 3 (Debian 12, Ubuntu 22.04 and newer have it). Without it the
 # script prints how to check by hand and stops, unless you pass --skip-signature-check:
 #   curl -fsSL <install URL> | sudo sh -s -- --skip-signature-check
+# A copy built without a release key (a test build) refuses to run at all, even with that option.
 set -eu
 
 REPO="__REPO__"
@@ -24,6 +25,16 @@ for arg in "$@"; do
     *) echo "unknown option: $arg (the only option is --skip-signature-check)" >&2; exit 2 ;;
   esac
 done
+
+if [ "$RELEASE_KEY_HEX" = UNSET ]; then
+  if [ "$SKIP_SIGNATURE" -eq 1 ]; then
+    echo "This copy of install.sh has no release key, so it cannot be trusted at all. Download install.sh from the official release page." >&2
+  else
+    echo "This install.sh was built without a release signing key, so it cannot check the signature." >&2
+    echo "Nothing was installed. Download install.sh from the official release page." >&2
+  fi
+  exit 1
+fi
 
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=amd64 ;;
@@ -59,15 +70,16 @@ have_openssl3() {
   esac
 }
 
+# The release key's fingerprint: the SHA-256 of its 32 raw bytes (the end of the DER key openssl
+# reads from the PEM file). sign-release.ts prints the same value for the project README.
+key_fingerprint() {
+  openssl pkey -pubin -in "$1" -outform DER | tail -c 32 | sha256sum | cut -d ' ' -f 1
+}
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 if [ "$SKIP_SIGNATURE" -eq 0 ]; then
-  if [ "$RELEASE_KEY_HEX" = UNSET ]; then
-    echo "This install.sh was built without a release signing key, so it cannot check the signature." >&2
-    echo "Nothing was installed. To install on the SHA-256 checksum alone, run it with --skip-signature-check." >&2
-    exit 1
-  fi
   if ! have_openssl3; then
     {
       echo "Checking the release signature needs OpenSSL 3, and this machine has: $(openssl version 2>/dev/null || echo 'no openssl')."
@@ -106,6 +118,8 @@ if [ "$SKIP_SIGNATURE" -eq 0 ]; then
     exit 1
   fi
   echo "The release signature is valid."
+  echo "Release key fingerprint: $(key_fingerprint "$TMP/release-key.pem")"
+  echo "  (It must match the release key fingerprint in the anyone-host README.)"
 else
   echo "WARNING: the release signature was not checked (--skip-signature-check). Only the SHA-256 checksum is." >&2
 fi

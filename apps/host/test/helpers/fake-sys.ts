@@ -1,5 +1,5 @@
 import { posix } from "node:path";
-import { DEFAULT_LOCK_TIMEOUT_MS, sysError, type ExecOptions, type ExecResult, type FileInfo, type FileWriter, type Sys } from "../../src/sys";
+import { DEFAULT_LOCK_TIMEOUT_MS, HARD_LINK_REFUSED, sysError, type ExecOptions, type ExecResult, type FileInfo, type FileWriter, type Sys } from "../../src/sys";
 
 type Node =
   | { kind: "file"; data: Uint8Array; mode: number; uid: number; gid: number }
@@ -174,6 +174,13 @@ export class FakeSys implements Sys {
     } else this.nodes.set(key, { kind: "file", data: bytes, mode, uid: 0, gid: 0 });
   }
 
+  /** Hard links share one node object (see link), so the link count is how many paths hold it. */
+  private nlink(n: Node): number {
+    let count = 0;
+    for (const v of this.nodes.values()) if (v === n) count++;
+    return count;
+  }
+
   /** Like realSys: the resolved key must be `within` joined with the path's part below it. */
   private checkWithin(path: string, key: string, within: string | undefined): void {
     if (within === undefined) return;
@@ -196,8 +203,16 @@ export class FakeSys implements Sys {
     return n.data.slice();
   }
 
-  async copyFileNoFollow(src: string, dst: string, mode: number, opts: { within?: string; maxBytes?: number } = {}): Promise<number> {
+  async copyFileNoFollow(
+    src: string,
+    dst: string,
+    mode: number,
+    opts: { within?: string; maxBytes?: number; owner?: number } = {},
+  ): Promise<number> {
     const n = this.regularNoFollow(src, opts.within);
+    if (opts.owner !== undefined && n.uid !== opts.owner && (this.nlink(n) > 1 || (n.mode & 0o004) === 0)) {
+      throw sysError("EPERM", src, HARD_LINK_REFUSED);
+    }
     if (opts.maxBytes !== undefined && n.data.length > opts.maxBytes) throw fsError("EFBIG", src);
     const key = this.target(dst);
     if (this.nodes.has(key)) throw fsError("EEXIST", dst);

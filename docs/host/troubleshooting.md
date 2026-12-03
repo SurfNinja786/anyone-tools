@@ -167,6 +167,7 @@ where it was, on the same port, without adding anything twice. Next time, run it
 | "Not published:" | `publish` found warnings. [first site](first-site.md) explains each one. |
 | "--force cannot override this" | A link that leaves the folder, or a site key. Remove it from the folder. |
 | "changed while anyone-host was reading the folder" | A file changed, or was replaced by a link, while `publish` copied it. Nothing was published. Try again when nothing else is writing to the folder. |
+| "is a hard link to a file owned by another user, or is not readable by everyone; anyone-host will not publish it" | The file belongs to a different user than the site folder does, and either it is a second name (a hard link) for another file, or other users may not read it. That is how someone could slip a private system file into your site. Nothing was published. If the file is yours, copy it (`cp`) instead of linking it, and make it readable (`chmod o+r file`), or make the site folder's owner its owner. |
 | "there is no index.html at the top of the folder" | Your front page will show "404 Not Found". Add an `index.html`. |
 | "setup has not run yet, so nothing serves these files" | The files were copied, but there is no site yet. Run setup. |
 

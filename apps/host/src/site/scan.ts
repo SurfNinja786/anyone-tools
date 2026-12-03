@@ -2,7 +2,7 @@ import { sanitizeLogLine } from "@anyone-tools/common";
 import { posix } from "node:path";
 import { constants as zlibConstants, gunzipSync } from "node:zlib";
 import type { Sys } from "../sys";
-import { imageHasGps, MAX_IMAGE_BYTES } from "./exif";
+import { IMAGE_NAME, imageHasGps, MAX_IMAGE_BYTES } from "./exif";
 import { asSourceChanged, dotAncestor, SYMLINK_RULE, symlinkTargetAllowed, walkSource, type SourceTree, type WalkLimits } from "./walk";
 
 export type FindingKind =
@@ -35,7 +35,7 @@ export const FINDING_TEXT = {
   privateFile: "this file is private on disk",
   privateFileTail: "publishing makes it public",
   archiveUnchecked: "could not check this archive for keys",
-  imageTooLarge: "too large to check for location data",
+  imageTooLarge: "too large to check for location data; remove its metadata or make it smaller, then publish again",
   gps: "has GPS location data: it can show where the photo was taken",
   imageUnreadable: "its metadata could not be read; check it for location data",
   textTooLarge: "too large to scan for external links; check it by hand",
@@ -103,7 +103,6 @@ const HTML_EXT = /\.(?:s?html?|xhtml|svg|xml|xsl|mml)$/i;
 const XML_EXT = /\.(?:xml|xsl|svg|xhtml)$/i;
 const CSS_EXT = /\.css$/i;
 const JS_EXT = /\.m?js$/i;
-const IMAGE_EXT = /\.(?:jpe?g|png)$/i;
 const EXTERNAL_SCHEMES = new Set(["http:", "https:", "ws:", "wss:", "ftp:"]);
 
 /** Strips C0 controls and spaces at both ends, by hand: /[\x00-\x20]+$/ is quadratic on a long run inside the value. */
@@ -806,12 +805,12 @@ export async function scanSite(sys: Sys, src: string, opts: { tree?: SourceTree;
       }
       if (verdict === "unchecked") out.push({ level: "warn", kind: "archive-unchecked", file: e.rel, detail: FINDING_TEXT.archiveUnchecked });
     }
-    if (IMAGE_EXT.test(e.rel)) {
+    if (IMAGE_NAME.test(e.rel)) {
       if (e.size > MAX_IMAGE_BYTES) {
-        out.push({ level: "info", kind: "too-large", file: e.rel, detail: FINDING_TEXT.imageTooLarge });
+        out.push({ level: "warn", kind: "too-large", file: e.rel, detail: FINDING_TEXT.imageTooLarge });
         continue;
       }
-      const gps = imageHasGps(await readListed(sys, root, e.rel, MAX_IMAGE_BYTES));
+      const gps = imageHasGps(await readListed(sys, root, e.rel, MAX_IMAGE_BYTES), e.rel);
       if (gps === "gps") out.push({ level: "warn", kind: "gps", file: e.rel, detail: FINDING_TEXT.gps });
       else if (gps === "unreadable") out.push({ level: "info", kind: "image-unreadable", file: e.rel, detail: FINDING_TEXT.imageUnreadable });
       continue;
