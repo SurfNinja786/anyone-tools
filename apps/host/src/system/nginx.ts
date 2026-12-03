@@ -33,6 +33,9 @@ server {
     # Only critical errors for this site: ordinary request errors would record the paths visitors ask for.
     error_log /var/log/nginx/error.log crit;
     log_not_found off;
+    # A request for a folder without its slash (/blog) is redirected to /blog/ with a relative
+    # Location, not http://<host>:<port>/blog/, which would show visitors this local port.
+    absolute_redirect off;
 
     add_header Referrer-Policy "no-referrer" always;
     add_header X-Content-Type-Options "nosniff" always;
