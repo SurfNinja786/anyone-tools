@@ -92,11 +92,21 @@ export interface Sys {
    * After opening, the descriptor's real path (/proc/self/fd) must be `within` joined with `path`'s
    * part below `within`. Otherwise a parent directory was swapped for a symlink after the walk, or
    * `path` is not under `within`: the handle is closed and EXDEV ("changed during publish") thrown.
-   * The check cannot see a hard link: a link inside `within` to a file elsewhere passes it. That is
-   * safe only because fs.protected_hardlinks=1 (the Debian/Ubuntu default) stops a user from
-   * hard-linking a file they do not own and cannot read and write, such as /etc/shadow.
+   * The check cannot see a hard link: a link inside `within` to a file elsewhere passes it.
+   *
+   * `owner` (copyFileNoFollow only) guards against that: after opening, the descriptor is fstat'ed,
+   * and a source NOT owned by `owner` is refused with EPERM (nothing created) when it has more than
+   * one link or is not readable by everyone. So a user who owns the site folder cannot hard-link
+   * /etc/shadow into it and have root copy it into a world-readable release, even where
+   * fs.protected_hardlinks=0. fs.protected_hardlinks=1 (the Debian/Ubuntu default) stops such a
+   * link being made at all; `owner` is the second defense for hosts that turned it off.
    */
-  copyFileNoFollow(src: string, dst: string, mode: number, opts?: { within?: string; maxBytes?: number }): Promise<number>;
+  copyFileNoFollow(
+    src: string,
+    dst: string,
+    mode: number,
+    opts?: { within?: string; maxBytes?: number; owner?: number },
+  ): Promise<number>;
   /**
    * Creates a NEW file at `path` (O_EXCL|O_NOFOLLOW: EEXIST if anything is there, a symlink
    * included) with exactly `mode`, for streaming a large download to disk. See FileWriter.
@@ -154,6 +164,9 @@ export const DEFAULT_KILL_GRACE_MS = 5_000;
 
 /** How long withLock waits for a held lock before EBUSY, unless the caller passes `timeoutMs`. */
 export const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
+
+/** copyFileNoFollow's EPERM message for a source that fails the `owner` check. */
+export const HARD_LINK_REFUSED = "a hard link to a file owned by another user, or not readable by everyone";
 
 /** The error shape both implementations throw for a refused symlink and other contract errors. */
 export function sysError(code: string, path: string, message = code): Error & { code: string; path: string } {
