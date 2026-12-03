@@ -11,7 +11,8 @@
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { parsePrivateKeyFile, publicKeyHexFromSeed, signSums } from "../src/release";
+import { sha256Hex } from "../src/hash";
+import { parsePrivateKeyFile, publicKeyHexFromSeed, releaseKeyFingerprint, signSums } from "../src/release";
 import { SIGNATURE_ASSET, verifySignature } from "../src/update";
 import { RELEASE_PUBLIC_KEY, RELEASE_PUBLIC_KEY_PLACEHOLDER, REPO, REPO_PLACEHOLDER } from "../src/version";
 
@@ -48,10 +49,21 @@ export async function signRelease(o: SignOptions): Promise<void> {
   } catch {
     throw new Error(`${sumsPath} is missing; run the build first`);
   }
+  const installPath = join(o.distDir, "install.sh");
+  let install: Uint8Array;
+  try {
+    install = new Uint8Array(await readFile(installPath));
+  } catch {
+    throw new Error(`${installPath} is missing; run the build first`);
+  }
   const sig = signSums(sums, seed);
   if (!verifySignature(sums, sig, o.expectedPublicKey)) throw new Error("the new signature does not verify; nothing was written");
   await writeFile(join(o.distDir, SIGNATURE_ASSET), sig);
   o.out(`Signed ${sumsPath} with key ${pub}: wrote ${join(o.distDir, SIGNATURE_ASSET)} (64 bytes).`);
+  o.out("");
+  o.out("Copy these two lines into the release notes and the install section of docs/host/README.md:");
+  o.out(`Installer SHA-256: ${sha256Hex(install)}`);
+  o.out(`Release key fingerprint: ${releaseKeyFingerprint(pub)}`);
 }
 
 export interface GenerateOptions {

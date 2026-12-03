@@ -70,6 +70,12 @@ have_openssl3() {
   esac
 }
 
+# The release key's fingerprint: the SHA-256 of its 32 raw bytes (the end of the DER key openssl
+# reads from the PEM file). sign-release.ts prints the same value for the project README.
+key_fingerprint() {
+  openssl pkey -pubin -in "$1" -outform DER | tail -c 32 | sha256sum | cut -d ' ' -f 1
+}
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -112,6 +118,8 @@ if [ "$SKIP_SIGNATURE" -eq 0 ]; then
     exit 1
   fi
   echo "The release signature is valid."
+  echo "Release key fingerprint: $(key_fingerprint "$TMP/release-key.pem")"
+  echo "  (It must match the release key fingerprint in the anyone-host README.)"
 else
   echo "WARNING: the release signature was not checked (--skip-signature-check). Only the SHA-256 checksum is." >&2
 fi

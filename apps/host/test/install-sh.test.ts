@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../src/hash";
-import { renderInstallScript, signSums } from "../src/release";
+import { releaseKeyFingerprint, renderInstallScript, signSums } from "../src/release";
 import { formatSha256Sums } from "../src/update";
 import { RELEASE_PUBLIC_KEY_PLACEHOLDER } from "../src/version";
 
@@ -97,6 +97,8 @@ describe("install.sh with OpenSSL 3", () => {
     expect(r.err).toBe("");
     expect(r.code).toBe(0);
     expect(r.out).toContain("The release signature is valid.");
+    // The same fingerprint sign-release.ts prints for the README, computed here by the shell.
+    expect(r.out).toContain(`Release key fingerprint: ${releaseKeyFingerprint(PUB)}`);
     expect(r.out).toContain("Next step: sudo anyone-host setup");
     expect(sha256Hex(new Uint8Array(await readFile(join(target, "anyone-host"))))).toBe(sha256Hex(BINARY));
     expect((await stat(join(target, "anyone-host"))).mode & 0o777).toBe(0o755);
@@ -270,6 +272,15 @@ describe("install.sh, other cases", () => {
     expect(text).toContain('REPO="someone/anyone-tools"');
     expect(text).toContain(`RELEASE_KEY_HEX="${PUB}"`);
     expect(text).not.toMatch(/__[A-Z_]+__/);
+  });
+
+  test.skipIf(!Bun.which("openssl"))("the fingerprint check in install.md gives the same fingerprint as sign-release.ts", async () => {
+    const guide = await readFile(join(import.meta.dir, "../../../docs/host/install.md"), "utf8");
+    const command = guide.split("\n").map((l) => l.trim()).find((l) => l.startsWith("sed -n 's/^RELEASE_KEY_SPKI="));
+    expect(command).toBeDefined();
+    const p = Bun.spawn(["sh", "-c", command!], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    expect((await new Response(p.stdout).text()).split(" ")[0]).toBe(releaseKeyFingerprint(PUB));
+    expect(await p.exited).toBe(0);
   });
 
   test.skipIf(!Bun.which("shellcheck"))("shellcheck finds nothing", async () => {

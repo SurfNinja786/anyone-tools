@@ -1,5 +1,6 @@
 // Release-time helpers for the build and sign scripts. Nothing here is part of the compiled CLI.
 import { ed25519 } from "@noble/curves/ed25519";
+import { sha256Hex } from "./hash";
 import { RELEASE_PUBLIC_KEY_PLACEHOLDER, REPO_PLACEHOLDER } from "./version";
 
 export const REPO_TOKEN = "__REPO__";
@@ -30,6 +31,16 @@ export function placeholderProblems(repo: string, publicKeyHex: string): string[
 export function publicKeySpkiBase64(publicKeyHex: string): string {
   if (!KEY_HEX.test(publicKeyHex)) throw new Error("a release public key must be 64 lowercase hex digits");
   return Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(publicKeyHex, "hex")]).toString("base64");
+}
+
+/**
+ * The release key's fingerprint: the SHA-256 of its 32 raw bytes, as 64 hex digits. install.sh
+ * prints the same value (its key_fingerprint takes the raw bytes from openssl), and sign-release.ts
+ * prints it for the README, so an owner can check the key inside a downloaded install.sh.
+ */
+export function releaseKeyFingerprint(publicKeyHex: string): string {
+  if (!KEY_HEX.test(publicKeyHex)) throw new Error("a release public key must be 64 lowercase hex digits");
+  return sha256Hex(new Uint8Array(Buffer.from(publicKeyHex, "hex")));
 }
 
 /**

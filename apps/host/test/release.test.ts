@@ -10,6 +10,7 @@ import {
   parsePrivateKeyFile,
   publicKeyHexFromSeed,
   publicKeySpkiBase64,
+  releaseKeyFingerprint,
   renderInstallScript,
   REPO_TOKEN,
   signSums,
@@ -109,6 +110,12 @@ describe("release keys", () => {
     expect(() => parsePrivateKeyFile(`${SEED_HEX}00`)).toThrow(/64 hex/);
     expect(() => parsePrivateKeyFile(`-----BEGIN PRIVATE KEY-----\n`)).toThrow(/64 hex/);
   });
+  test("the key fingerprint is the SHA-256 of the 32 raw key bytes, as hex", () => {
+    const want = new Bun.CryptoHasher("sha256").update(Buffer.from(PUB, "hex")).digest("hex");
+    expect(releaseKeyFingerprint(PUB)).toBe(want);
+    expect(releaseKeyFingerprint(PUB)).toMatch(/^[0-9a-f]{64}$/);
+    expect(() => releaseKeyFingerprint("abc")).toThrow(/64/);
+  });
   test("publicKeyHexFromSeed matches noble", () => {
     expect(publicKeyHexFromSeed(SEED)).toBe(PUB);
   });
@@ -143,10 +150,23 @@ describe("sign-release script", () => {
   test("signs dist/SHA256SUMS and writes the raw 64-byte SHA256SUMS.sig", async () => {
     const sums = formatSha256Sums([{ name: "install.sh", bytes: enc.encode("#!/bin/sh\n") }]);
     await writeFile(join(dist, "SHA256SUMS"), sums);
-    await signRelease({ keyFile, distDir: dist, expectedPublicKey: PUB, repo: REPO, out: quiet });
+    await writeFile(join(dist, "install.sh"), "#!/bin/sh\n");
+    const lines: string[] = [];
+    await signRelease({ keyFile, distDir: dist, expectedPublicKey: PUB, repo: REPO, out: (l) => lines.push(l) });
     const sig = new Uint8Array(await readFile(join(dist, "SHA256SUMS.sig")));
     expect(sig.length).toBe(64);
     expect(verifySignature(enc.encode(sums), sig, PUB)).toBe(true);
+    // The two lines the owner copies into the README.
+    const installSha = new Bun.CryptoHasher("sha256").update("#!/bin/sh\n").digest("hex");
+    expect(lines).toContain(`Installer SHA-256: ${installSha}`);
+    expect(lines).toContain(`Release key fingerprint: ${releaseKeyFingerprint(PUB)}`);
+  });
+
+  test("refuses when dist has no install.sh", async () => {
+    const noInstall = join(dir, "no-install");
+    await mkdir(noInstall);
+    await writeFile(join(noInstall, "SHA256SUMS"), formatSha256Sums([{ name: "x", bytes: enc.encode("x") }]));
+    await expect(signRelease({ keyFile, distDir: noInstall, expectedPublicKey: PUB, repo: REPO, out: quiet })).rejects.toThrow(/install\.sh/);
   });
 
   test("refuses a key whose public half is not RELEASE_PUBLIC_KEY", async () => {

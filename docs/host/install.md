@@ -30,8 +30,11 @@ Every release comes with three things besides the program:
   signature.
 - `install.sh`, the install script.
 
-So the signature proves the list is genuine, and the list proves the program is genuine. Both
-checks happen below, whichever way you install.
+Both checks happen below, whichever way you install. Together they stop a damaged download, and a
+program or fingerprint list that someone swapped on the way to you. They cannot protect you from
+everything: install.sh carries the release key it checks with, and it comes from the same release
+page as the program. Someone who took over that page could change install.sh too, and put in a
+key of their own. To rule that out, check the installer itself first (below).
 
 The anyone-host release key:
 
@@ -41,6 +44,34 @@ The anyone-host release key:
 <!-- At the first release, replace both UNSET values above with the real key (sign-release.ts
      --generate prints the hex; publicKeySpkiBase64 in apps/host/src/release.ts gives the second
      form). apps/host/test/docs.test.ts fails until this file matches RELEASE_PUBLIC_KEY. -->
+
+## Check the installer yourself (recommended)
+
+This takes two minutes and shows that your install.sh is the one the maintainer published, by
+comparing it with values in the [anyone-host README](README.md), which lives in the project's code
+and not on the release page.
+
+1. Download install.sh instead of piping it straight into `sh`:
+
+       curl -fsSLO https://github.com/OWNER/anyone-tools/releases/latest/download/install.sh
+
+2. Work out its SHA-256 and compare it with the "Installer SHA-256" in the README. They must be
+   exactly the same:
+
+       sha256sum install.sh
+
+3. Check the release key written inside it. This prints the key's fingerprint:
+
+       sed -n 's/^RELEASE_KEY_SPKI="\(.*\)"$/\1/p' install.sh | openssl base64 -d -A | tail -c 32 | sha256sum
+
+   It must match the "Release key fingerprint" in the README. install.sh prints the same value
+   when it runs, as `Release key fingerprint:`, right after `The release signature is valid.`
+
+4. Then run it:
+
+       sudo sh install.sh
+
+If either value does not match, do not run anything, and report it on the project's issue page.
 
 ## Option 1: the install script
 
