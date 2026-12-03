@@ -1,18 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { deflateSync } from "node:zlib";
-import { imageHasGps, jpegHasGps, MAX_IMAGE_BYTES, pngHasGps, tiffHasGps } from "../src/site/exif";
+import { imageHasGps, jpegHasGps, MAX_IMAGE_BYTES, pngHasGps, rawScanHasGps, tiffHasGps, webpHasGps } from "../src/site/exif";
 import {
   app0Jfif,
   app1Exif,
   app1Xmp,
   cat,
   exifChunk,
+  isobmff,
   itxtChunk,
   jpeg,
   png,
+  riffChunk,
   textChunk,
   tiff,
   tiffGpsInExifIfd,
+  webp,
   XMP_NO_GPS,
   XMP_WITH_GPS,
   ztxtChunk,
@@ -136,7 +139,68 @@ describe("inflate budget per image", () => {
   });
 });
 
+const latin1 = (t: string) => Uint8Array.from(t, (c) => c.charCodeAt(0));
+
+describe("webpHasGps", () => {
+  test("an EXIF chunk with a GPS IFD, with or without the Exif\\0\\0 prefix", () => {
+    expect(webpHasGps(webp(riffChunk("EXIF", tiff({ gps: "latlon" }))))).toBe("gps");
+    expect(webpHasGps(webp(riffChunk("EXIF", cat(latin1("Exif\0\0"), tiff({ gps: "latlon", le: false })))))).toBe("gps");
+  });
+  test("an EXIF chunk without GPS, or no metadata at all", () => {
+    expect(webpHasGps(webp(riffChunk("EXIF", tiff({ gps: "none" }))))).toBe("none");
+    expect(webpHasGps(webp())).toBe("none");
+  });
+  test("GPS in an XMP chunk", () => {
+    expect(webpHasGps(webp(riffChunk("XMP ", new TextEncoder().encode(XMP_WITH_GPS))))).toBe("gps");
+    expect(webpHasGps(webp(riffChunk("XMP ", new TextEncoder().encode(XMP_NO_GPS))))).toBe("none");
+  });
+  test("odd-sized chunks are padded, so a later chunk is still found", () => {
+    expect(webpHasGps(webp(riffChunk("ICCP", Uint8Array.from([1, 2, 3])), riffChunk("EXIF", tiff({ gps: "latlon" }))))).toBe("gps");
+  });
+  test("a malformed file is unreadable", () => {
+    expect(webpHasGps(latin1("RIFF\0\0\0\0WEBX"))).toBe("unreadable");
+    expect(webpHasGps(latin1("RIFF"))).toBe("unreadable");
+    const truncated = webp(riffChunk("EXIF", tiff({ gps: "none" })));
+    expect(webpHasGps(truncated.subarray(0, truncated.length - 4))).toBe("unreadable");
+    expect(webpHasGps(webp(riffChunk("EXIF", latin1("garbage!"))))).toBe("unreadable");
+  });
+});
+
+describe("rawScanHasGps (HEIC, HEIF, AVIF, JPEG XL)", () => {
+  test("an Exif\\0\\0 + TIFF block with GPS anywhere in the file", () => {
+    expect(rawScanHasGps(isobmff("heic", tiff({ gps: "latlon" })))).toBe("gps");
+    expect(rawScanHasGps(isobmff("heic", tiff({ gps: "latlon", le: false })))).toBe("gps");
+  });
+  test("an Exif block without GPS, or no Exif at all", () => {
+    expect(rawScanHasGps(isobmff("heic", tiff({ gps: "none" })))).toBe("none");
+    expect(rawScanHasGps(isobmff("avif"))).toBe("none");
+  });
+  test("XMP GPS text anywhere", () => {
+    expect(rawScanHasGps(cat(isobmff("avif"), new TextEncoder().encode(XMP_WITH_GPS)))).toBe("gps");
+  });
+  test("an Exif TIFF header that never parses is unreadable; a later good one still counts", () => {
+    const broken = cat(latin1("Exif\0\0"), Uint8Array.from([0x49, 0x49, 42, 0, 0xff, 0xff, 0xff, 0x7f]));
+    expect(rawScanHasGps(cat(isobmff("avif"), broken))).toBe("unreadable");
+    expect(rawScanHasGps(cat(broken, isobmff("heic", tiff({ gps: "latlon" }))))).toBe("gps");
+  });
+  test("Exif\\0\\0 not followed by a TIFF header is ignored", () => {
+    expect(rawScanHasGps(cat(isobmff("avif"), latin1("Exif\0\0not a tiff")))).toBe("none");
+  });
+});
+
 describe("imageHasGps", () => {
+  test("routes WebP, TIFF and HEIC/HEIF/AVIF/JXL by file name", () => {
+    expect(imageHasGps(webp(riffChunk("EXIF", tiff({ gps: "latlon" }))), "a.webp")).toBe("gps");
+    expect(imageHasGps(tiff({ gps: "latlon" }), "a.tif")).toBe("gps");
+    expect(imageHasGps(tiff({ gps: "latlon", le: false }), "a.TIFF")).toBe("gps");
+    expect(imageHasGps(tiff({ gps: "none" }), "a.tiff")).toBe("none");
+    for (const name of ["a.heic", "a.heif", "a.avif", "a.jxl"]) {
+      expect(imageHasGps(isobmff("heic", tiff({ gps: "latlon" })), name)).toBe("gps");
+      expect(imageHasGps(isobmff("avif"), name)).toBe("none");
+    }
+    expect(imageHasGps(latin1("not a webp at all"), "a.webp")).toBe("unreadable");
+  });
+
   test("dispatches on magic bytes; null for anything else", () => {
     expect(imageHasGps(jpeg(app1Exif(tiff({ gps: "latlon" }))))).toBe("gps");
     expect(imageHasGps(png(exifChunk(tiff({ gps: "latlon" }))))).toBe("gps");

@@ -97,6 +97,25 @@ export const itxtChunk = (keyword: string, text: string, compressed: boolean): C
 });
 export const exifChunk = (t: Uint8Array): Chunk => ({ type: "eXIf", data: t });
 
+/** A RIFF chunk: 4-char id, little-endian u32 size, data, one pad byte when the size is odd. */
+export const riffChunk = (id: string, data: Uint8Array): Uint8Array =>
+  cat(latin1(id), u32(data.length, true), data, data.length % 2 ? [0] : []);
+
+/** "RIFF" + size + "WEBP", a minimal VP8L image chunk, then the given chunks. */
+export function webp(...chunks: Uint8Array[]): Uint8Array {
+  const body = cat(latin1("WEBP"), riffChunk("VP8L", Uint8Array.from([0x2f, 0, 0, 0, 0])), ...chunks);
+  return cat(latin1("RIFF"), u32(body.length, true), body);
+}
+
+/** An ISOBMFF-like blob (HEIC/AVIF): an ftyp box, filler, and optionally an Exif item ("Exif\0\0" + TIFF). */
+export function isobmff(brand: string, exif?: Uint8Array): Uint8Array {
+  const ftyp = cat(u32(16, false), latin1("ftyp"), latin1(brand), u32(0, false));
+  const filler = new Uint8Array(64).fill(0x11);
+  if (!exif) return cat(ftyp, filler, latin1("mdat"), filler);
+  // HEIC stores the Exif item with a 4-byte offset to the TIFF header before "Exif\0\0".
+  return cat(ftyp, filler, u32(6, false), latin1("Exif\0\0"), exif, filler);
+}
+
 export const XMP_WITH_GPS = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description exif:GPSLatitude="51,30.0N" exif:GPSLongitude="0,7.5W"/></rdf:RDF></x:xmpmeta>`;
 export const XMP_NO_GPS = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmp:CreatorTool="Editor"/></rdf:RDF></x:xmpmeta>`;
 export { cat };

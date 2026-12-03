@@ -6,6 +6,7 @@ import {
   extractCssUrls,
   decodeEntities,
   extractHtmlUrls,
+  FINDING_TEXT,
   formatFindings,
   isExternalUrl,
   scanSite,
@@ -15,7 +16,8 @@ import { renderTemplate, TEMPLATE_NAMES } from "../src/site/templates";
 import { SourceChangedError, walkSource } from "../src/site/walk";
 import { gzipSync } from "node:zlib";
 import { FakeSys } from "./helpers/fake-sys";
-import { app1Exif, exifChunk, jpeg, png, tiff } from "./helpers/images";
+import { MAX_IMAGE_BYTES } from "../src/site/exif";
+import { app1Exif, exifChunk, isobmff, jpeg, png, riffChunk, tiff, webp } from "./helpers/images";
 
 describe("isExternalUrl", () => {
   const cases: [string, boolean][] = [
@@ -356,6 +358,32 @@ describe("scanSite", () => {
   test("an unreadable image is info, not a warning", async () => {
     const sys = new FakeSys().seedFile("/s/broken.jpg", Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff]));
     expect(summary(await scanSite(sys, "/s"))).toEqual(["info image-unreadable broken.jpg"]);
+  });
+
+  test("WebP, TIFF and HEIC photos are checked for location data too", async () => {
+    const sys = new FakeSys()
+      .seedFile("/s/a.webp", webp(riffChunk("EXIF", tiff({ gps: "latlon" }))))
+      .seedFile("/s/b.tif", tiff({ gps: "latlon" }))
+      .seedFile("/s/c.heic", isobmff("heic", tiff({ gps: "latlon" })))
+      .seedFile("/s/d.avif", isobmff("avif"))
+      .seedFile("/s/e.webp", webp())
+      .seedFile("/s/f.webp", Uint8Array.from([1, 2, 3]));
+    expect(summary(await scanSite(sys, "/s"))).toEqual([
+      "warn gps a.webp",
+      "warn gps b.tif",
+      "warn gps c.heic",
+      "info image-unreadable f.webp",
+    ]);
+  });
+
+  test("an image too large to check is a warning that says what to do", async () => {
+    const sys = new FakeSys().seedFile("/s/huge.jpg", new Uint8Array(MAX_IMAGE_BYTES + 1));
+    const fs = await scanSite(sys, "/s");
+    expect(summary(fs)).toEqual(["warn too-large huge.jpg"]);
+    expect(fs[0]!.detail).toBe(FINDING_TEXT.imageTooLarge);
+    expect(FINDING_TEXT.imageTooLarge).toContain("too large to check for location data");
+    expect(FINDING_TEXT.imageTooLarge).toMatch(/metadata/);
+    expect(FINDING_TEXT.imageTooLarge).toMatch(/smaller/);
   });
 
   test("all three templates scan clean", async () => {
