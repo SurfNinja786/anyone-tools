@@ -2,6 +2,20 @@
 
 Ideas to build after Part 1 (status page) and Part 2 (anyone-host) are released. Noted Dec 2 2026. None of these are designed yet: each one gets its own brainstorm → spec → plan when its turn comes.
 
+## Order of work (agreed Dec 2 2026)
+
+1. **Upstream fixes as pull requests to Anyone's repos**, alongside the first release. See `docs/anyone-upstream-issues.md`. Start with these:
+   - npm client: bundle anon 0.4.10.2 or later, so it can open `.anyone` sites.
+   - npm CLI: default to ORPort 0 (client only).
+   - `install.sh`: add a client-only mode.
+2. **Ask the team for their wish list** in the Discord update.
+3. **Desktop access:** a browser extension or small desktop app that opens `.anyone` links in normal Chrome or Firefox. Phones are covered by AnyoneVPN (Android) and Anyone's own browser (iOS), but the desktop app looks abandoned.
+
+Later candidates:
+- **anyone-host for apps:** run a Docker or Node app on `.anyone`, not only static files.
+- **Starter sites with low legal risk:** private pastebin, community forum, secure tip line.
+- **Relay-operator tools:** check what the team's existing dashboard is missing first.
+
 ## 1. .anyone site directory (the main one)
 
 A browsable list of `.anyone` sites with a short description and category for each, so people can find what exists on the network.
