@@ -340,7 +340,10 @@ export function makeSetupCommand(opts: SetupOptions = { anonKeySha256: ANON_KEY_
 
     // ---- packages (they stay installed even if a later step fails) ----
     step("1/6 Adding Anyone's package repository");
-    await ensureAnonRepo(ctx.sys, ctx.net, platform.codename, opts.anonKeySha256, { sleep: ctx.sleep });
+    await ensureAnonRepo(ctx.sys, ctx.net, platform.codename, opts.anonKeySha256, {
+      sleep: ctx.sleep,
+      log: (line) => ctx.io.out(`    ${line}`),
+    });
     await preseedTerms(ctx.sys);
     step("2/6 Installing anon and nginx (this can take a few minutes)");
     await installPackages(ctx.sys, { sleep: ctx.sleep });

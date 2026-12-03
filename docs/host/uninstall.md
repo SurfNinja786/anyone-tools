@@ -62,8 +62,9 @@ These stay, so uninstalling anyone-host does not break anything else that uses t
 - **The `anon` and `nginx` packages.** anon keeps running as a plain client (with no site).
 - **Your own files** in `/srv/anyone-site`, or any folder you published.
 - **The program itself.**
-- **Anyone's package source** `/etc/apt/sources.list.d/anon.list` and its key
-  `/etc/apt/trusted.gpg.d/anon.asc`, so `apt-get upgrade` keeps updating anon.
+- **Anyone's package source** `/etc/apt/sources.list.d/anon.list`, its key
+  `/etc/apt/keyrings/anon.asc` and its pin `/etc/apt/preferences.d/anon.pref` (which lets that
+  source supply only the anon packages), so `apt-get upgrade` keeps updating anon.
 - **Your answer to the Anyone terms**, kept by the package system as `anon anon/terms`.
 - **anon starting at boot** (`systemctl enable anon`).
 
@@ -72,13 +73,13 @@ purging the anon package can delete anon's folder `/var/lib/anon`, keys included
 
     sudo systemctl disable --now anon
     sudo apt-get purge anon nginx
-    sudo rm /etc/apt/sources.list.d/anon.list /etc/apt/trusted.gpg.d/anon.asc
+    sudo rm /etc/apt/sources.list.d/anon.list /etc/apt/keyrings/anon.asc /etc/apt/preferences.d/anon.pref
     sudo apt-get update
     echo PURGE | sudo debconf-communicate anon
     sudo rm /usr/local/bin/anyone-host
 
 What each line does: stops anon and keeps it from starting at boot; removes both packages and their
-settings (skip `nginx` if something else uses it); removes Anyone's package source and key; tells
+settings (skip `nginx` if something else uses it); removes Anyone's package source, key and pin; tells
 apt the source is gone; forgets your answer to the terms; removes the anyone-host program.
 
 If you kept the keys (and did not remove anon's folder `/var/lib/anon`), running

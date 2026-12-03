@@ -24,16 +24,17 @@ curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v1.3.12"
 
 **Why:** nginx serves the page, certbot gets the HTTPS certificate, git fetches the code, and Bun runs the checker. Installing Bun under `/usr/local` puts it at `/usr/local/bin/bun`, which is the exact path the service file uses. `bun-v1.3.12` pins the exact Bun version the code is tested with, so a new Bun release can't surprise you. The last line should print `1.3.12`.
 
-Then install the Anyone client (`anon`) from Anyone's apt repository. These are the same commands Anyone's own installer uses:
+Then install the Anyone client (`anon`) from Anyone's apt repository. These are the commands Anyone's own installer uses, except that the key goes in `/etc/apt/keyrings` instead of `/etc/apt/trusted.gpg.d`:
 
 ```bash
 . /etc/os-release
-wget -qO- https://deb.en.anyone.tech/anon.asc | tee /etc/apt/trusted.gpg.d/anon.asc
-echo "deb [signed-by=/etc/apt/trusted.gpg.d/anon.asc] https://deb.en.anyone.tech anon-live-$VERSION_CODENAME main" | tee /etc/apt/sources.list.d/anon.list
+mkdir -p /etc/apt/keyrings
+wget -qO- https://deb.en.anyone.tech/anon.asc | tee /etc/apt/keyrings/anon.asc
+echo "deb [signed-by=/etc/apt/keyrings/anon.asc] https://deb.en.anyone.tech anon-live-$VERSION_CODENAME main" | tee /etc/apt/sources.list.d/anon.list
 apt-get update && apt-get install -y anon
 ```
 
-**Why:** the first line loads your system's release name (for example `bookworm` or `noble`) into `$VERSION_CODENAME`, which the third line needs. The next two lines tell apt to trust Anyone's signing key and add their package repository. The last line installs `anon`.
+**Why:** the first line loads your system's release name (for example `bookworm` or `noble`) into `$VERSION_CODENAME`, which the fourth line needs. The next three lines make a folder for the key, save Anyone's signing key there and add their package repository. apt trusts a key in `/etc/apt/keyrings` only for the source that names it (`signed-by=`); a key in `/etc/apt/trusted.gpg.d` would be trusted for every source on the server. The last line installs `anon`.
 
 **Do NOT run Anyone's `install.sh`; it configures a relay.** That script overwrites `/etc/anon/anonrc` with a relay setup (it opens a relay port and turns off the SOCKS port the checker needs). This server must be a client only. Step 4 gives anon the right config.
 

@@ -79,7 +79,8 @@ describe("owner guides", () => {
     expect(u).toContain("full path that starts with `/`");
     for (const w of ["`n`", "`no`", "`skip`"]) expect(u).toContain(w);
     expect(u).toContain(ANONRC_KEPT_BACKUP);
-    for (const p of [PATHS.aptSource, PATHS.aptKey]) expect(u).toContain(p);
+    for (const p of [PATHS.aptSource, PATHS.aptKey, PATHS.aptPref]) expect(u).toContain(p);
+    expect(u).not.toContain(PATHS.aptKeyLegacy);
     expect(u).toContain("anon anon/terms");
     expect(read("troubleshooting.md")).toContain(ANONRC_KEPT_BACKUP);
   });

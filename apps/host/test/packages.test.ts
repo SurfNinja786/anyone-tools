@@ -5,6 +5,7 @@ import { PATHS } from "../src/paths";
 import {
   ANON_KEY_SHA256,
   ANON_KEY_URL,
+  APT_PREF,
   aptSourceLine,
   ensureAnonRepo,
   KEY_DOWNLOAD_ATTEMPTS,
@@ -34,7 +35,7 @@ describe("ensureAnonRepo", () => {
 
   test("source line matches Anyone's documented format", () => {
     expect(aptSourceLine("noble")).toBe(
-      "deb [signed-by=/etc/apt/trusted.gpg.d/anon.asc] https://deb.en.anyone.tech anon-live-noble main\n",
+      "deb [signed-by=/etc/apt/keyrings/anon.asc] https://deb.en.anyone.tech anon-live-noble main\n",
     );
   });
 
@@ -98,6 +99,64 @@ describe("ensureAnonRepo", () => {
     await expect(ensureAnonRepo(new FakeSys(), net, "noble", KEY_HASH, { sleep: async (ms) => void sleeps.push(ms) })).rejects.toThrow(PackagesError);
     expect(net.gets).toHaveLength(1);
     expect(sleeps).toEqual([]);
+  });
+
+  test("keeps the key in /etc/apt/keyrings (0755), not trusted.gpg.d where apt trusts it for every source", async () => {
+    expect(PATHS.aptKey).toBe("/etc/apt/keyrings/anon.asc");
+    expect(PATHS.aptKeyLegacy).toBe("/etc/apt/trusted.gpg.d/anon.asc");
+    const sys = new FakeSys();
+    await ensureAnonRepo(sys, keyNet(), "noble", KEY_HASH);
+    expect((await sys.stat("/etc/apt/keyrings"))?.mode).toBe(0o755);
+    expect(await sys.exists(PATHS.aptKeyLegacy)).toBe(false);
+    expect(aptSourceLine("noble")).toContain(`signed-by=${PATHS.aptKey}`);
+  });
+
+  test("removes an old copy of Anyone's key from trusted.gpg.d and says so", async () => {
+    const sys = new FakeSys().seedFile(PATHS.aptKeyLegacy, KEY, 0o644);
+    const lines: string[] = [];
+    await ensureAnonRepo(sys, keyNet(), "noble", KEY_HASH, { log: (l) => void lines.push(l) });
+    expect(await sys.exists(PATHS.aptKeyLegacy)).toBe(false);
+    expect(sys.text(PATHS.aptKey)).toBe(new TextDecoder().decode(KEY));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(PATHS.aptKeyLegacy);
+  });
+
+  test("leaves any other file at the old key path alone", async () => {
+    const other = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nsomeone else's key\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const sys = new FakeSys().seedFile(PATHS.aptKeyLegacy, other, 0o644);
+    const lines: string[] = [];
+    await ensureAnonRepo(sys, keyNet(), "noble", KEY_HASH, { log: (l) => void lines.push(l) });
+    expect(sys.text(PATHS.aptKeyLegacy)).toBe(other);
+    expect(lines).toEqual([]);
+  });
+
+  test("leaves a symlink at the old key path alone, even one pointing at a matching key", async () => {
+    const sys = new FakeSys().seedFile("/root/anon.asc", KEY, 0o644).seedLink(PATHS.aptKeyLegacy, "/root/anon.asc");
+    await ensureAnonRepo(sys, keyNet(), "noble", KEY_HASH);
+    expect((await sys.stat(PATHS.aptKeyLegacy))?.type).toBe("symlink");
+  });
+
+  test("writes the apt pin (0644) so Anyone's repository can only supply the anon packages", async () => {
+    const sys = new FakeSys();
+    await ensureAnonRepo(sys, keyNet(), "noble", KEY_HASH);
+    expect(PATHS.aptPref).toBe("/etc/apt/preferences.d/anon.pref");
+    expect(sys.text(PATHS.aptPref)).toBe(APT_PREF);
+    expect((await sys.stat(PATHS.aptPref))?.mode).toBe(0o644);
+    expect(APT_PREF).toBe(
+      "# Written by anyone-host: Anyone's repository may only supply the anon packages.\n" +
+        "Package: anon anon-geoipdb\nPin: origin deb.en.anyone.tech\nPin-Priority: 500\n\n" +
+        "Package: *\nPin: origin deb.en.anyone.tech\nPin-Priority: -1\n",
+    );
+  });
+
+  test("an identical apt pin is not rewritten; a changed one is", async () => {
+    const sys = new FakeSys().seedFile(PATHS.aptPref, APT_PREF, 0o600);
+    await ensureAnonRepo(sys, keyNet(), "noble", KEY_HASH);
+    expect((await sys.stat(PATHS.aptPref))?.mode).toBe(0o600); // identical: not rewritten
+    const edited = new FakeSys().seedFile(PATHS.aptPref, "Package: *\nPin-Priority: 1000\n", 0o600);
+    await ensureAnonRepo(edited, keyNet(), "noble", KEY_HASH);
+    expect(edited.text(PATHS.aptPref)).toBe(APT_PREF);
+    expect((await edited.stat(PATHS.aptPref))?.mode).toBe(0o644);
   });
 
   test("an already-correct key is not downloaded again", async () => {
