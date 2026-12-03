@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   KEY_HEX_TOKEN,
+  placeholderProblems,
   KEY_SPKI_TOKEN,
   parsePrivateKeyFile,
   publicKeyHexFromSeed,
@@ -14,13 +15,14 @@ import {
   signSums,
 } from "../src/release";
 import { formatSha256Sums, verifySignature } from "../src/update";
-import { RELEASE_PUBLIC_KEY_PLACEHOLDER } from "../src/version";
+import { RELEASE_PUBLIC_KEY, RELEASE_PUBLIC_KEY_PLACEHOLDER, REPO as REAL_REPO, REPO_PLACEHOLDER } from "../src/version";
 import { generateKey, signRelease } from "../scripts/sign-release";
 
 const enc = new TextEncoder();
 const SEED = new Uint8Array(32).fill(7);
 const SEED_HEX = Buffer.from(SEED).toString("hex");
 const PUB = Buffer.from(ed25519.getPublicKey(SEED)).toString("hex");
+const REPO = "someone/anyone-tools";
 const TEMPLATE = `REPO="${REPO_TOKEN}"\nKEY="${KEY_HEX_TOKEN}"\nSPKI="${KEY_SPKI_TOKEN}"\n# https://github.com/${REPO_TOKEN}\n`;
 
 describe("renderInstallScript", () => {
@@ -31,10 +33,15 @@ describe("renderInstallScript", () => {
       `REPO="someone/anyone-tools"\nKEY="${PUB}"\nSPKI="${publicKeySpkiBase64(PUB)}"\n# https://github.com/someone/anyone-tools\n`,
     );
   });
-  test("an unset key is written as UNSET, which install.sh refuses without --skip-signature-check", () => {
+  test("an unset key is written as UNSET, which install.sh refuses even with --skip-signature-check", async () => {
     const out = renderInstallScript(TEMPLATE, "a/b", RELEASE_PUBLIC_KEY_PLACEHOLDER);
     expect(out).toContain('KEY="UNSET"');
     expect(out).toContain('SPKI="UNSET"');
+    const real = renderInstallScript(await readFile(join(import.meta.dir, "../install.sh"), "utf8"), "a/b", RELEASE_PUBLIC_KEY_PLACEHOLDER);
+    const guard = real.indexOf('if [ "$RELEASE_KEY_HEX" = UNSET ]; then');
+    expect(guard).toBeGreaterThan(0);
+    expect(guard).toBeLessThan(real.indexOf("download \"$BASE_URL"));
+    expect(real).toContain("This copy of install.sh has no release key, so it cannot be trusted at all.");
   });
   test("refuses a repo that is not owner/name, so nothing odd lands in a shell script", () => {
     expect(() => renderInstallScript(TEMPLATE, 'x"; rm -rf /; "', PUB)).toThrow(/owner\/name/);
@@ -49,6 +56,41 @@ describe("renderInstallScript", () => {
     expect(() => renderInstallScript("echo hi", "a/b", PUB)).toThrow(/__REPO__/);
     expect(() => renderInstallScript(`${REPO_TOKEN} ${KEY_HEX_TOKEN}`, "a/b", PUB)).toThrow(new RegExp(KEY_SPKI_TOKEN));
     expect(() => renderInstallScript(`${REPO_TOKEN} ${KEY_SPKI_TOKEN}`, "a/b", PUB)).toThrow(new RegExp(KEY_HEX_TOKEN));
+  });
+});
+
+describe("placeholderProblems (the build refuses a release build while any is listed)", () => {
+  test("none for a real repo and key", () => {
+    expect(placeholderProblems(REPO, PUB)).toEqual([]);
+  });
+  test("names each placeholder still set", () => {
+    const both = placeholderProblems(REPO_PLACEHOLDER, RELEASE_PUBLIC_KEY_PLACEHOLDER);
+    expect(both).toHaveLength(2);
+    expect(both[0]).toContain("REPO");
+    expect(both[1]).toContain("RELEASE_PUBLIC_KEY");
+    expect(placeholderProblems(REPO_PLACEHOLDER, PUB)).toHaveLength(1);
+    expect(placeholderProblems(REPO, RELEASE_PUBLIC_KEY_PLACEHOLDER)).toHaveLength(1);
+  });
+});
+
+// Runs only while the checked-in version.ts still holds a placeholder (until the first release).
+describe.skipIf(placeholderProblems(REAL_REPO, RELEASE_PUBLIC_KEY).length === 0)("build.ts", () => {
+  const build = (args: string[]) =>
+    Bun.spawnSync([process.execPath, join(import.meta.dir, "../scripts/build.ts"), ...args], { stdout: "pipe", stderr: "pipe" });
+  test("refuses with placeholders unless --dev, before building anything", () => {
+    const p = build(["--only", "nonsense-arch-so-nothing-builds"]);
+    const err = p.stderr.toString();
+    expect(p.exitCode).toBe(1);
+    expect(err).toContain("not for release");
+    expect(err).toContain("--dev");
+  });
+  test("--dev keeps the warning and says it is a dev build", () => {
+    // An unknown --only stops it right after the placeholder check, so this builds nothing.
+    const p = build(["--dev", "--only", "nonsense-arch-so-nothing-builds"]);
+    const all = p.stdout.toString() + p.stderr.toString();
+    expect(all).toContain("DEV BUILD: not for release");
+    expect(all).toContain("WARNING:");
+    expect(p.exitCode).toBe(2);
   });
 });
 
@@ -101,7 +143,7 @@ describe("sign-release script", () => {
   test("signs dist/SHA256SUMS and writes the raw 64-byte SHA256SUMS.sig", async () => {
     const sums = formatSha256Sums([{ name: "install.sh", bytes: enc.encode("#!/bin/sh\n") }]);
     await writeFile(join(dist, "SHA256SUMS"), sums);
-    await signRelease({ keyFile, distDir: dist, expectedPublicKey: PUB, out: quiet });
+    await signRelease({ keyFile, distDir: dist, expectedPublicKey: PUB, repo: REPO, out: quiet });
     const sig = new Uint8Array(await readFile(join(dist, "SHA256SUMS.sig")));
     expect(sig.length).toBe(64);
     expect(verifySignature(enc.encode(sums), sig, PUB)).toBe(true);
@@ -109,26 +151,32 @@ describe("sign-release script", () => {
 
   test("refuses a key whose public half is not RELEASE_PUBLIC_KEY", async () => {
     const other = publicKeyHexFromSeed(new Uint8Array(32).fill(8));
-    await expect(signRelease({ keyFile, distDir: dist, expectedPublicKey: other, out: quiet })).rejects.toThrow(/does not match RELEASE_PUBLIC_KEY/);
+    await expect(signRelease({ keyFile, distDir: dist, expectedPublicKey: other, repo: REPO, out: quiet })).rejects.toThrow(/does not match RELEASE_PUBLIC_KEY/);
   });
 
   test("refuses while RELEASE_PUBLIC_KEY is unset", async () => {
     await expect(
-      signRelease({ keyFile, distDir: dist, expectedPublicKey: RELEASE_PUBLIC_KEY_PLACEHOLDER, out: quiet }),
+      signRelease({ keyFile, distDir: dist, expectedPublicKey: RELEASE_PUBLIC_KEY_PLACEHOLDER, repo: REPO, out: quiet }),
     ).rejects.toThrow(/RELEASE_PUBLIC_KEY is unset/);
+  });
+
+  test("refuses while REPO is still the placeholder", async () => {
+    await expect(
+      signRelease({ keyFile, distDir: dist, expectedPublicKey: PUB, repo: REPO_PLACEHOLDER, out: quiet }),
+    ).rejects.toThrow(/REPO is still/);
   });
 
   test("refuses a key file that other users can read", async () => {
     const loose = join(dir, "loose.key");
     await writeFile(loose, SEED_HEX);
     await chmod(loose, 0o644);
-    await expect(signRelease({ keyFile: loose, distDir: dist, expectedPublicKey: PUB, out: quiet })).rejects.toThrow(/chmod 600/);
+    await expect(signRelease({ keyFile: loose, distDir: dist, expectedPublicKey: PUB, repo: REPO, out: quiet })).rejects.toThrow(/chmod 600/);
   });
 
   test("refuses when dist has no SHA256SUMS", async () => {
     const empty = join(dir, "empty");
     await mkdir(empty);
-    await expect(signRelease({ keyFile, distDir: empty, expectedPublicKey: PUB, out: quiet })).rejects.toThrow(/SHA256SUMS/);
+    await expect(signRelease({ keyFile, distDir: empty, expectedPublicKey: PUB, repo: REPO, out: quiet })).rejects.toThrow(/SHA256SUMS/);
   });
 
   test("generateKey writes a 0600 key file and returns its public key", async () => {

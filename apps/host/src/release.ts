@@ -1,6 +1,6 @@
 // Release-time helpers for the build and sign scripts. Nothing here is part of the compiled CLI.
 import { ed25519 } from "@noble/curves/ed25519";
-import { RELEASE_PUBLIC_KEY_PLACEHOLDER } from "./version";
+import { RELEASE_PUBLIC_KEY_PLACEHOLDER, REPO_PLACEHOLDER } from "./version";
 
 export const REPO_TOKEN = "__REPO__";
 /** The release key as 64 hex digits, shown to the owner by install.sh. */
@@ -13,6 +13,20 @@ const KEY_HEX = /^[0-9a-f]{64}$/;
 /** DER prefix of an Ed25519 SubjectPublicKeyInfo (RFC 8410); the 32 key bytes follow. */
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
+/**
+ * The release-time values in version.ts that still hold their placeholder, one sentence each.
+ * build.ts refuses a release build while this is not empty (a --dev build only warns), and
+ * sign-release.ts refuses to sign.
+ */
+export function placeholderProblems(repo: string, publicKeyHex: string): string[] {
+  const problems: string[] = [];
+  if (repo === REPO_PLACEHOLDER) problems.push(`REPO in apps/host/src/version.ts is still "${REPO_PLACEHOLDER}".`);
+  if (publicKeyHex === RELEASE_PUBLIC_KEY_PLACEHOLDER) {
+    problems.push(`RELEASE_PUBLIC_KEY in apps/host/src/version.ts is still "${RELEASE_PUBLIC_KEY_PLACEHOLDER}".`);
+  }
+  return problems;
+}
+
 export function publicKeySpkiBase64(publicKeyHex: string): string {
   if (!KEY_HEX.test(publicKeyHex)) throw new Error("a release public key must be 64 lowercase hex digits");
   return Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(publicKeyHex, "hex")]).toString("base64");
@@ -20,8 +34,8 @@ export function publicKeySpkiBase64(publicKeyHex: string): string {
 
 /**
  * install.sh is kept in the repo with tokens; the build fills in REPO and RELEASE_PUBLIC_KEY from
- * version.ts. An unset key is written as UNSET, which install.sh refuses unless the owner passes
- * --skip-signature-check.
+ * version.ts. An unset key is written as UNSET, which install.sh always refuses (only a --dev
+ * build can have one).
  */
 export function renderInstallScript(template: string, repo: string, publicKeyHex: string): string {
   if (!REPO_SHAPE.test(repo)) throw new Error(`REPO must look like owner/name, got ${JSON.stringify(repo.slice(0, 80))}`);

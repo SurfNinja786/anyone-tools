@@ -197,16 +197,27 @@ describe("install.sh without a usable openssl", () => {
 });
 
 describe("install.sh, other cases", () => {
-  test("a build without a release key refuses unless --skip-signature-check", async () => {
+  test("a build without a release key refuses, and does not suggest --skip-signature-check", async () => {
     files = signedRelease();
     const target = join(dir, "unset/bin");
     const r = await install(target, { script: unsetScript });
     expect(r.code).toBe(1);
     expect(r.err).toContain("built without a release signing key");
+    expect(r.err).toContain("Download install.sh from the official release page.");
+    expect(r.err).not.toContain("--skip-signature-check");
     expect(await installed(target)).toBe(false);
-    const ok = await install(target, { script: unsetScript, args: ["--skip-signature-check"] });
-    expect(ok.code).toBe(0);
-    expect(await installed(target)).toBe(true);
+  });
+
+  test("a build without a release key refuses --skip-signature-check too", async () => {
+    files = { [NAME]: BINARY_TEXT, SHA256SUMS: GOOD_SUMS };
+    const target = join(dir, "unsetskip/bin");
+    const r = await install(target, { script: unsetScript, args: ["--skip-signature-check"] });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain(
+      "This copy of install.sh has no release key, so it cannot be trusted at all. Download install.sh from the official release page.",
+    );
+    expect(r.out).not.toContain("Downloading");
+    expect(await installed(target)).toBe(false);
   });
 
   test.skipIf(!Bun.which("wget"))("without curl it falls back to wget --https-only and still checks the download (final review M4)", async () => {
