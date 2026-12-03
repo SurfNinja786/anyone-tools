@@ -21,6 +21,22 @@ Full-text search across `.anyone` sites, built on top of the directory.
 - **Content risk:** hidden services can host illegal material. Index only text from sites in the directory that passed moderation, respect `robots.txt`, and never store images or files.
 - **When:** only worth building once there are enough sites to search. A directory covers the first few hundred sites.
 
+## What happens at millions of sites
+
+The question that started the directory and search ideas: what happens when the network has millions of sites? These notes are from the Dec 2 2026 discussion.
+
+- **anyone-host has no limit.** Each owner runs their own server, so nothing central gets overloaded.
+- **The status page is fine up to thousands of sites.** Today it checks every site through one anon client on one server. At millions it needs:
+  - several checker servers, each taking a share of the list;
+  - fewer checks per site, for example hourly instead of every few minutes;
+  - a database instead of static pages.
+- **Anyone's name list has to change too.** `/tld/anyone` is downloaded as one file. At millions of names it needs paging, or a "changes since" download. That's Anyone's side, and worth raising with their team when the time comes.
+- **The directory and search engine are the answer for people.** Nobody can browse a million-line list, so at that scale people find sites through categories (the directory) and through search.
+  - Crawling a million hidden services takes many crawler servers working in parallel. Each fetch through the network takes seconds.
+  - The search index needs a real search backend: Postgres full-text search at first, a dedicated engine later.
+- **Sites without a registered name** can't be found at all, because the network keeps unregistered addresses private by design. The directory can only list sites whose owners register a name or submit the site.
+- **Don't build for millions now.** There are 4 real sites today. Design each piece so it can be split across more servers later, and build it simple.
+
 ## 3. Raspberry Pi "site in a box" image
 
 A ready-made SD card image for a Raspberry Pi. Flash it, plug it in, and it boots into anyone-host setup, with a site on the network a few minutes later.
