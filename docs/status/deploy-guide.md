@@ -53,11 +53,11 @@ The status should say **active (running)**. anon's real service is `anon@default
 
 ## 3. Get the code
 
-Replace `<your repo URL>` with the real address of the anyone-tools repository (for example `https://github.com/<owner>/anyone-tools.git`). If the repository is private, the server needs permission to read it: add a read-only **deploy key** (an SSH key made on the server, added in the repository's settings) and use the `git@github.com:...` address, or use an access token. Your Git host's help pages explain both.
+If you use your own fork, put its address in place of the one below. If the repository is private, the server needs permission to read it: add a read-only **deploy key** (an SSH key made on the server, added in the repository's settings) and use the `git@github.com:...` address, or use an access token. Your Git host's help pages explain both.
 
 ```bash
 useradd --system --home /nonexistent --shell /usr/sbin/nologin anyone-status
-git clone <your repo URL> /opt/anyone-tools
+git clone https://github.com/SurfNinja786/anyone-tools.git /opt/anyone-tools
 cd /opt/anyone-tools && bun install --production --frozen-lockfile
 mkdir -p /var/www/anyone-status
 chown anyone-status:anyone-status /var/www/anyone-status

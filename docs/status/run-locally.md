@@ -9,7 +9,7 @@ This guide runs the checker against the real Anyone network, on your own machine
 - **The code**, with its dependencies installed:
 
 ```bash
-git clone <your repo URL> ~/anyone-tools
+git clone https://github.com/SurfNinja786/anyone-tools.git ~/anyone-tools
 cd ~/anyone-tools
 bun install
 ```
